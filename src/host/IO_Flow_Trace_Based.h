@@ -22,6 +22,7 @@ public:
 	void NVMe_consume_io_request(Completion_Queue_Entry *);
 	void SATA_consume_io_request(Host_IO_Request *);
 	void Start_simulation();
+	bool Has_finite_workload() const override { return true; }
 	void Validate_simulation_config();
 	void Execute_simulator_event(MQSimEngine::Sim_Event *);
 	void Get_statistics(Utils::Workload_Statistics &stats, LPA_type (*Convert_host_logical_address_to_device_address)(LHA_type lha),

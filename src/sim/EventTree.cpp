@@ -10,6 +10,7 @@ namespace MQSimEngine
 
 	EventTree::EventTree()
 	{
+		Count = 0;
 		// set up the sentinel node. the sentinel node is the key to a successfull
 		// implementation and for understanding the red-black tree properties.
 		SentinelNode = new EventTreeNode();
@@ -23,6 +24,7 @@ namespace MQSimEngine
 
 	EventTree::~EventTree()
 	{
+		Clear();
 		if (SentinelNode != NULL)
 			delete SentinelNode;
 	}
@@ -498,7 +500,18 @@ namespace MQSimEngine
 	///<summary>
 	void EventTree::Clear()
 	{
+		while (Count != 0) {
+			EventTreeNode* node = Get_min_node();
+			Sim_Event* event = node->FirstSimEvent;
+			while (event != NULL) {
+				Sim_Event* next = event->Next_event;
+				delete event;
+				event = next;
+			}
+			Remove(node);
+		}
 		rbTree = SentinelNode;
+		lastNodeFound = SentinelNode;
 		Count = 0;
 	}
 }

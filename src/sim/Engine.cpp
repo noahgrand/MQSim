@@ -20,6 +20,8 @@ namespace MQSimEngine
 		_sim_time = 0;
 		stop = false;
 		started = false;
+		Set_progress_watchdog(std::function<Progress_Sample()>(), 0);
+		Set_completion_handler(std::function<bool()>());
 		Utils::Logical_Address_Partitioning_Unit::Reset();
 	}
 
@@ -78,6 +80,8 @@ namespace MQSimEngine
 		}
 		
 		Sim_Event* ev = NULL;
+		if (progress_sampler && no_progress_event_limit != 0) last_progress_token = progress_sampler().Token;
+		Check_completion();
 		while (true) {
 			if (_EventList->Count == 0 || stop) {
 				break;
@@ -91,10 +95,19 @@ namespace MQSimEngine
 			while (ev != NULL) {
 				if(!ev->Ignore) {
 					ev->Target_sim_object->Execute_simulator_event(ev);
+					Check_execution_progress();
+					Check_completion();
 				}
 				Sim_Event* consumed_event = ev;
 				ev = ev->Next_event;
 				delete consumed_event;
+				minNode->FirstSimEvent = ev;
+				if (stop) {
+					// Retain unconsumed same-time events for reporting/reset. This
+					// also bounds a callback chain that keeps appending at Now.
+					if (ev == NULL) _EventList->Remove(minNode);
+					return;
+				}
 			}
 			_EventList->Remove(minNode);
 		}
@@ -103,6 +116,37 @@ namespace MQSimEngine
 	void Engine::Stop_simulation()
 	{
 		stop = true;
+	}
+
+	void Engine::Check_completion()
+	{
+		if (!stop && completion_handler && completion_handler()) {
+			completion_reached = true;
+			stop = true;
+		}
+	}
+
+	void Engine::Set_progress_watchdog(std::function<Progress_Sample()> sampler, std::uint64_t event_limit)
+	{
+		if (event_limit != 0 && !sampler) throw std::invalid_argument("A progress guard requires a sampler");
+		progress_sampler = std::move(sampler);
+		no_progress_event_limit = event_limit;
+		events_without_progress = 0;
+		last_progress_token = 0;
+		no_progress_detected = false;
+	}
+
+	void Engine::Check_execution_progress()
+	{
+		if (!progress_sampler || no_progress_event_limit == 0 || stop) return;
+		const Progress_Sample sample = progress_sampler();
+		if (!sample.Work_pending || sample.Token != last_progress_token) {
+			events_without_progress = 0;
+			last_progress_token = sample.Token;
+		} else if (++events_without_progress >= no_progress_event_limit) {
+			no_progress_detected = true;
+			stop = true;
+		}
 	}
 
 	bool Engine::Has_started()

@@ -459,6 +459,12 @@ IO_Flow_Base::IO_Flow_Base(const sim_object_id_type &name, uint16_t flow_id, LHA
 		return STAT_generated_request_count;
 	}
 
+	bool IO_Flow_Base::Has_finished_generating() const
+	{
+		return stop_time > 0 ? Simulator->Time() > stop_time
+			: STAT_generated_request_count >= total_requests_to_be_generated;
+	}
+
 	uint32_t IO_Flow_Base::Get_serviced_request_count()
 	{
 		return STAT_serviced_request_count;
