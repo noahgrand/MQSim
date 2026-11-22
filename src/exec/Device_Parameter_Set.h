@@ -1,6 +1,7 @@
 #ifndef DEVICE_PARAMETER_SET_H
 #define DEVICE_PARAMETER_SET_H
 
+#include <cstdint>
 #include "../ssd/SSD_Defs.h"
 #include "../ssd/Host_Interface_Defs.h"
 #include "../ssd/Host_Interface_Base.h"
@@ -36,6 +37,10 @@ public:
 	static unsigned int CMT_Capacity;//Size of SRAM/DRAM space that is used to cache address mapping table, the unit is bytes
 	static SSD_Components::CMT_Sharing_Mode CMT_Sharing_Mode;//How the entire CMT space is shared among concurrently running flows
 	static SSD_Components::Flash_Plane_Allocation_Scheme_Type Plane_Allocation_Scheme;
+	static bool Temperature_Aware_Placement_Enabled;
+	static std::uint64_t Temperature_History_Window_Size;//Recent host page writes per stream
+	static std::uint64_t Temperature_Warm_Threshold;
+	static std::uint64_t Temperature_Hot_Threshold;
 	static SSD_Components::Flash_Scheduling_Type Transaction_Scheduling_Policy;
 	static double Overprovisioning_Ratio;//The ratio of spare space with respect to the whole available storage space of SSD
 	static double GC_Exec_Threshold;//The threshold for the ratio of free pages that used to trigger GC
@@ -55,6 +60,7 @@ public:
 	static unsigned int Chip_No_Per_Channel;
 	static SSD_Components::ONFI_Protocol Flash_Comm_Protocol;
 	static Flash_Parameter_Set Flash_Parameters;
+	static void Validate_temperature_placement_configuration();
 	void XML_serialize(Utils::XmlWriter& xmlwriter);
 	void XML_deserialize(rapidxml::xml_node<> *node);
 };

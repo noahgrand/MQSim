@@ -28,6 +28,13 @@
 		<CMT_Capacity>2097152</CMT_Capacity>
 		<CMT_Sharing_Mode>SHARED</CMT_Sharing_Mode>
 		<Plane_Allocation_Scheme>CWDP</Plane_Allocation_Scheme>
+		<!-- Optional page-level temperature placement; see docs/temperature-aware-placement.md. -->
+		<Temperature_Aware_Placement_Enabled>false</Temperature_Aware_Placement_Enabled>
+		<!-- N host page-write observations per stream, deduplicated within each request. -->
+		<Temperature_History_Window_Size>4096</Temperature_History_Window_Size>
+		<!-- Cold below warm; warm below hot; hot at or above hot. Require 2 <= warm < hot <= N. -->
+		<Temperature_Warm_Threshold>2</Temperature_Warm_Threshold>
+		<Temperature_Hot_Threshold>4</Temperature_Hot_Threshold>
 		<Transaction_Scheduling_Policy>PRIORITY_OUT_OF_ORDER</Transaction_Scheduling_Policy>
 		<Overprovisioning_Ratio>0.07</Overprovisioning_Ratio>
 		<GC_Exec_Threshold>0.05000</GC_Exec_Threshold>

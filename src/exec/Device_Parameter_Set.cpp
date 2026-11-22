@@ -1,6 +1,41 @@
 #include "Device_Parameter_Set.h"
 #include <algorithm>
+#include <cctype>
+#include <limits>
+#include <stdexcept>
 
+namespace
+{
+	std::uint64_t parse_temperature_unsigned(const char* text, const char* parameter_name)
+	{
+		const std::string value(text);
+		if (value.empty()) {
+			throw std::invalid_argument(std::string(parameter_name) + " must be an unsigned decimal integer");
+		}
+		std::uint64_t result = 0;
+		for (char character : value) {
+			if (character < '0' || character > '9') {
+				throw std::invalid_argument(std::string(parameter_name) + " must contain decimal digits only");
+			}
+			const std::uint64_t digit = static_cast<std::uint64_t>(character - '0');
+			if (result > (std::numeric_limits<std::uint64_t>::max() - digit) / 10) {
+				throw std::out_of_range(std::string(parameter_name) + " exceeds the 64-bit unsigned range");
+			}
+			result = result * 10 + digit;
+		}
+		return result;
+	}
+
+	bool parse_temperature_enabled(const char* text)
+	{
+		std::string value(text);
+		std::transform(value.begin(), value.end(), value.begin(),
+			[](unsigned char character) { return static_cast<char>(std::toupper(character)); });
+		if (value == "TRUE") return true;
+		if (value == "FALSE") return false;
+		throw std::invalid_argument("Temperature_Aware_Placement_Enabled must be true or false");
+	}
+}
 
 
 int Device_Parameter_Set::Seed = 123;//Seed for random number generation (used in device's random number generators)
@@ -23,6 +58,10 @@ bool Device_Parameter_Set::Ideal_Mapping_Table = false;//If mapping is ideal, th
 unsigned int Device_Parameter_Set::CMT_Capacity = 2 * 1024 * 1024;//Size of SRAM/DRAM space that is used to cache address mapping table in bytes
 SSD_Components::CMT_Sharing_Mode Device_Parameter_Set::CMT_Sharing_Mode = SSD_Components::CMT_Sharing_Mode::SHARED;//How the entire CMT space is shared among concurrently running flows
 SSD_Components::Flash_Plane_Allocation_Scheme_Type Device_Parameter_Set::Plane_Allocation_Scheme = SSD_Components::Flash_Plane_Allocation_Scheme_Type::CWDP;
+bool Device_Parameter_Set::Temperature_Aware_Placement_Enabled = false;
+std::uint64_t Device_Parameter_Set::Temperature_History_Window_Size = 4096;
+std::uint64_t Device_Parameter_Set::Temperature_Warm_Threshold = 2;
+std::uint64_t Device_Parameter_Set::Temperature_Hot_Threshold = 4;
 SSD_Components::Flash_Scheduling_Type Device_Parameter_Set::Transaction_Scheduling_Policy = SSD_Components::Flash_Scheduling_Type::OUT_OF_ORDER;
 double Device_Parameter_Set::Overprovisioning_Ratio = 0.07;//The ratio of spare space with respect to the whole available storage space of SSD
 double Device_Parameter_Set::GC_Exec_Threshold = 0.05;//The threshold for the ratio of free pages that used to trigger GC
@@ -43,8 +82,22 @@ unsigned int Device_Parameter_Set::Chip_No_Per_Channel = 4;
 SSD_Components::ONFI_Protocol Device_Parameter_Set::Flash_Comm_Protocol = SSD_Components::ONFI_Protocol::NVDDR2;
 Flash_Parameter_Set Device_Parameter_Set::Flash_Parameters;
 
+void Device_Parameter_Set::Validate_temperature_placement_configuration()
+{
+	if (Temperature_Aware_Placement_Enabled
+		&& Address_Mapping != SSD_Components::Flash_Address_Mapping_Type::PAGE_LEVEL) {
+		throw std::invalid_argument("Temperature placement requires Address_Mapping=PAGE_LEVEL; other mapping modes are unsupported");
+	}
+	if (Temperature_History_Window_Size == 0 || Temperature_Warm_Threshold < 2
+		|| Temperature_Warm_Threshold >= Temperature_Hot_Threshold
+		|| Temperature_Hot_Threshold > Temperature_History_Window_Size) {
+		throw std::invalid_argument("Temperature placement requires 2 <= warm threshold < hot threshold <= positive history window size");
+	}
+}
+
 void Device_Parameter_Set::XML_serialize(Utils::XmlWriter& xmlwriter)
 {
+	Validate_temperature_placement_configuration();
 	std::string tmp;
 	tmp = "Device_Parameter_Set";
 	xmlwriter.Write_open_tag(tmp);
@@ -177,6 +230,22 @@ void Device_Parameter_Set::XML_serialize(Utils::XmlWriter& xmlwriter)
 		default:
 			break;
 	}
+	xmlwriter.Write_attribute_string(attr, val);
+
+	attr = "Temperature_Aware_Placement_Enabled";
+	val = (Temperature_Aware_Placement_Enabled ? "true" : "false");
+	xmlwriter.Write_attribute_string(attr, val);
+
+	attr = "Temperature_History_Window_Size";
+	val = std::to_string(Temperature_History_Window_Size);
+	xmlwriter.Write_attribute_string(attr, val);
+
+	attr = "Temperature_Warm_Threshold";
+	val = std::to_string(Temperature_Warm_Threshold);
+	xmlwriter.Write_attribute_string(attr, val);
+
+	attr = "Temperature_Hot_Threshold";
+	val = std::to_string(Temperature_Hot_Threshold);
 	xmlwriter.Write_attribute_string(attr, val);
 
 	attr = "Plane_Allocation_Scheme";
@@ -376,6 +445,12 @@ void Device_Parameter_Set::XML_serialize(Utils::XmlWriter& xmlwriter)
 
 void Device_Parameter_Set::XML_deserialize(rapidxml::xml_node<> *node)
 {
+	// Static parameters can survive earlier loads; omitted new fields must
+	// still select the backward-compatible defaults for this configuration.
+	Temperature_Aware_Placement_Enabled = false;
+	Temperature_History_Window_Size = 4096;
+	Temperature_Warm_Threshold = 2;
+	Temperature_Hot_Threshold = 4;
 	try
 	{
 		for (auto param = node->first_node(); param; param = param->next_sibling()) {
@@ -386,6 +461,14 @@ void Device_Parameter_Set::XML_deserialize(rapidxml::xml_node<> *node)
 				std::string val = param->value();
 				std::transform(val.begin(), val.end(), val.begin(), ::toupper);
 				Enabled_Preconditioning = (val.compare("FALSE") == 0 ? false : true);
+			} else if (strcmp(param->name(), "Temperature_Aware_Placement_Enabled") == 0) {
+				Temperature_Aware_Placement_Enabled = parse_temperature_enabled(param->value());
+			} else if (strcmp(param->name(), "Temperature_History_Window_Size") == 0) {
+				Temperature_History_Window_Size = parse_temperature_unsigned(param->value(), param->name());
+			} else if (strcmp(param->name(), "Temperature_Warm_Threshold") == 0) {
+				Temperature_Warm_Threshold = parse_temperature_unsigned(param->value(), param->name());
+			} else if (strcmp(param->name(), "Temperature_Hot_Threshold") == 0) {
+				Temperature_Hot_Threshold = parse_temperature_unsigned(param->value(), param->name());
 			} else if (strcmp(param->name(), "Memory_Type") == 0) {
 				std::string val = param->value();
 				std::transform(val.begin(), val.end(), val.begin(), ::toupper);
@@ -472,7 +555,7 @@ void Device_Parameter_Set::XML_deserialize(rapidxml::xml_node<> *node)
 				std::transform(val.begin(), val.end(), val.begin(), ::toupper);
 				if (strcmp(val.c_str(), "SHARED") == 0) {
 					CMT_Sharing_Mode = SSD_Components::CMT_Sharing_Mode::SHARED;
-				} else if (strcmp(val.c_str(), "EQUAL_PARTITIONING") == 0) {
+				} else if (strcmp(val.c_str(), "EQUAL_PARTITIONING") == 0 || strcmp(val.c_str(), "EQUAL_SIZE_PARTITIONING") == 0) {
 					CMT_Sharing_Mode = SSD_Components::CMT_Sharing_Mode::EQUAL_SIZE_PARTITIONING;
 				} else {
 					PRINT_ERROR("Unknown CMT sharing mode specified in the SSD configuration file")
@@ -631,6 +714,11 @@ void Device_Parameter_Set::XML_deserialize(rapidxml::xml_node<> *node)
 				Flash_Parameters.XML_deserialize(param);
 			}
 		}
+		Validate_temperature_placement_configuration();
+	}
+	catch (const std::exception& error)
+	{
+		PRINT_ERROR("Error in Device_Parameter_Set: " << error.what())
 	}
 	catch (...)
 	{
