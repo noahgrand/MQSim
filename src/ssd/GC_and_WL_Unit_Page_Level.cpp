@@ -32,7 +32,9 @@ namespace SSD_Components
 		for (unsigned int die_id = 0; die_id < die_no_per_chip; die_id++) {
 			for (unsigned int plane_id = 0; plane_id < plane_no_per_die; plane_id++) {
 				addr.DieID = die_id; addr.PlaneID = plane_id;
-				if (block_manager->Get_pool_size(addr) < block_pool_gc_hard_threshold)
+				const unsigned int available_blocks = block_manager->Is_temperature_aware_placement_enabled()
+					? block_manager->Get_gc_pool_size(addr) : block_manager->Get_pool_size(addr);
+				if (available_blocks < block_pool_gc_hard_threshold)
 					return true;
 			}
 		}
@@ -42,9 +44,54 @@ namespace SSD_Components
 
 	void GC_and_WL_Unit_Page_Level::Check_gc_required(const unsigned int free_block_pool_size, const NVM::FlashMemory::Physical_Page_Address& plane_address)
 	{
-		if (free_block_pool_size < block_pool_gc_threshold) {
+		if (!block_manager->Is_temperature_aware_placement_enabled()) {
+			Check_gc_required_now(free_block_pool_size, plane_address);
+			return;
+		}
+		// CMT eviction and page allocation can request GC before their caller
+		// commits its mapping. Copyback moves mappings synchronously, so never
+		// start it recursively from one of those incomplete operations.
+		pending_gc_checks[std::make_tuple(plane_address.ChannelID, plane_address.ChipID,
+			plane_address.DieID, plane_address.PlaneID)] = plane_address;
+		if (!gc_check_event_pending) {
+			gc_check_event_pending = true;
+			Simulator->Register_sim_event(Simulator->Time(), this);
+		}
+	}
+
+	void GC_and_WL_Unit_Page_Level::Execute_simulator_event(MQSimEngine::Sim_Event* event)
+	{
+		(void)event;
+		gc_check_event_pending = false;
+		std::map<Plane_key, NVM::FlashMemory::Physical_Page_Address> checks;
+		checks.swap(pending_gc_checks);
+		for (const auto& check : checks) {
+			// A check may have waited behind other same-time allocations. Use
+			// the current pool size and reapply all normal victim safety rules.
+			Check_gc_required_now(block_manager->Get_pool_size(check.second), check.second);
+		}
+	}
+
+	void GC_and_WL_Unit_Page_Level::Check_gc_required_now(const unsigned int free_block_pool_size, const NVM::FlashMemory::Physical_Page_Address& plane_address)
+	{
+		const bool temperature_placement = block_manager->Is_temperature_aware_placement_enabled();
+		const unsigned int available_blocks = temperature_placement
+			? block_manager->Get_gc_pool_size(plane_address) : free_block_pool_size;
+		if (available_blocks < block_pool_gc_threshold) {
 			flash_block_ID_type gc_candidate_block_id = block_manager->Get_coldest_block_id(plane_address);
 			PlaneBookKeepingType* pbke = block_manager->Get_plane_bookkeeping_entry(plane_address);
+
+			// Once writes are blocked and no erase is already making progress,
+			// sampling a zero-reclaim block must not strand a useful victim.
+			const bool require_progress = temperature_placement && available_blocks == 0
+				&& pbke->Ongoing_erase_operations.empty()
+				&& address_mapping_unit->Get_pending_capacity_transaction_count(plane_address) != 0;
+			const auto eligible_candidate = [this, pbke, require_progress](flash_block_ID_type id) {
+				return is_safe_gc_wl_candidate(pbke, id)
+					&& (!require_progress || (pbke->Blocks[id].Invalid_page_count > 0
+						&& (block_selection_policy != GC_Block_Selection_Policy_Type::RANDOM_PP
+							|| pbke->Blocks[id].Invalid_page_count >= random_pp_threshold)));
+			};
 
 			if (pbke->Ongoing_erase_operations.size() >= max_ongoing_gc_reqs_per_plane) {
 				return;
@@ -53,6 +100,19 @@ namespace SSD_Components
 			switch (block_selection_policy) {
 				case SSD_Components::GC_Block_Selection_Policy_Type::GREEDY://Find the set of blocks with maximum number of invalid pages and no free pages
 				{
+					if (temperature_placement) {
+						bool found = false;
+						for (flash_block_ID_type id = 0; id < block_no_per_plane; id++) {
+							if (pbke->Blocks[id].Current_page_write_index == pages_no_per_block
+								&& eligible_candidate(id)
+								&& (!found || pbke->Blocks[id].Invalid_page_count > pbke->Blocks[gc_candidate_block_id].Invalid_page_count)) {
+								gc_candidate_block_id = id;
+								found = true;
+							}
+						}
+						if (!found) return;
+						break;
+					}
 					gc_candidate_block_id = 0;
 					if (pbke->Ongoing_erase_operations.find(0) != pbke->Ongoing_erase_operations.end()) {
 						gc_candidate_block_id++;
@@ -60,7 +120,7 @@ namespace SSD_Components
 					for (flash_block_ID_type block_id = 1; block_id < block_no_per_plane; block_id++) {
 						if (pbke->Blocks[block_id].Invalid_page_count > pbke->Blocks[gc_candidate_block_id].Invalid_page_count
 							&& pbke->Blocks[block_id].Current_page_write_index == pages_no_per_block
-							&& is_safe_gc_wl_candidate(pbke, block_id)) {
+							&& eligible_candidate(block_id)) {
 							gc_candidate_block_id = block_id;
 						}
 					}
@@ -69,13 +129,20 @@ namespace SSD_Components
 				case SSD_Components::GC_Block_Selection_Policy_Type::RGA:
 				{
 					std::set<flash_block_ID_type> random_set;
-					while (random_set.size() < rga_set_size) {
-						flash_block_ID_type block_id = random_generator.Uniform_uint(0, block_no_per_plane - 1);
-						if (pbke->Ongoing_erase_operations.find(block_id) == pbke->Ongoing_erase_operations.end()
-							&& is_safe_gc_wl_candidate(pbke, block_id)) {
-							random_set.insert(block_id);
-							}
+					// Uniform sampling without replacement retains RGA's policy,
+					// and terminates when fewer than rga_set_size blocks are safe.
+					std::vector<flash_block_ID_type> eligible;
+					for (flash_block_ID_type id = 0; id < block_no_per_plane; id++) {
+						if (eligible_candidate(id)
+							&& (!temperature_placement || pbke->Blocks[id].Current_page_write_index == pages_no_per_block)) eligible.push_back(id);
 					}
+					while (!eligible.empty() && random_set.size() < rga_set_size) {
+						const unsigned int index = random_generator.Uniform_uint(0, (unsigned int)eligible.size() - 1);
+						random_set.insert(eligible[index]);
+						eligible[index] = eligible.back();
+						eligible.pop_back();
+					}
+					if (random_set.empty()) return;
 					gc_candidate_block_id = *random_set.begin();
 					for(auto &block_id : random_set) {
 						if (pbke->Blocks[block_id].Invalid_page_count > pbke->Blocks[gc_candidate_block_id].Invalid_page_count
@@ -87,22 +154,42 @@ namespace SSD_Components
 				}
 				case SSD_Components::GC_Block_Selection_Policy_Type::RANDOM:
 				{
+					if (temperature_placement) {
+						std::vector<flash_block_ID_type> eligible;
+						for (flash_block_ID_type id = 0; id < block_no_per_plane; id++) {
+							if (eligible_candidate(id)
+								&& pbke->Blocks[id].Current_page_write_index == pages_no_per_block) eligible.push_back(id);
+						}
+						if (eligible.empty()) return;
+						gc_candidate_block_id = eligible[random_generator.Uniform_uint(0, (unsigned int)eligible.size() - 1)];
+						break;
+					}
 					gc_candidate_block_id = random_generator.Uniform_uint(0, block_no_per_plane - 1);
 					unsigned int repeat = 0;
 
 					//A write frontier block should not be selected for garbage collection
-					while (!is_safe_gc_wl_candidate(pbke, gc_candidate_block_id) && repeat++ < block_no_per_plane) {
+					while (!eligible_candidate(gc_candidate_block_id) && repeat++ < block_no_per_plane) {
 						gc_candidate_block_id = random_generator.Uniform_uint(0, block_no_per_plane - 1);
 					}
 					break;
 				}
 				case SSD_Components::GC_Block_Selection_Policy_Type::RANDOM_P:
 				{
+					if (temperature_placement) {
+						std::vector<flash_block_ID_type> eligible;
+						for (flash_block_ID_type id = 0; id < block_no_per_plane; id++) {
+							if (eligible_candidate(id)
+								&& pbke->Blocks[id].Current_page_write_index == pages_no_per_block) eligible.push_back(id);
+						}
+						if (eligible.empty()) return;
+						gc_candidate_block_id = eligible[random_generator.Uniform_uint(0, (unsigned int)eligible.size() - 1)];
+						break;
+					}
 					gc_candidate_block_id = random_generator.Uniform_uint(0, block_no_per_plane - 1);
 					unsigned int repeat = 0;
 
 					//A write frontier block or a block with free pages should not be selected for garbage collection
-					while ((pbke->Blocks[gc_candidate_block_id].Current_page_write_index < pages_no_per_block || !is_safe_gc_wl_candidate(pbke, gc_candidate_block_id))
+					while ((pbke->Blocks[gc_candidate_block_id].Current_page_write_index < pages_no_per_block || !eligible_candidate(gc_candidate_block_id))
 						&& repeat++ < block_no_per_plane) {
 						gc_candidate_block_id = random_generator.Uniform_uint(0, block_no_per_plane - 1);
 					}
@@ -110,19 +197,47 @@ namespace SSD_Components
 				}
 				case SSD_Components::GC_Block_Selection_Policy_Type::RANDOM_PP:
 				{
+					if (temperature_placement) {
+						std::vector<flash_block_ID_type> eligible;
+						for (flash_block_ID_type id = 0; id < block_no_per_plane; id++) {
+							if (eligible_candidate(id)
+								&& pbke->Blocks[id].Current_page_write_index == pages_no_per_block
+								&& pbke->Blocks[id].Invalid_page_count >= random_pp_threshold) eligible.push_back(id);
+						}
+						if (eligible.empty()) return;
+						gc_candidate_block_id = eligible[random_generator.Uniform_uint(0, (unsigned int)eligible.size() - 1)];
+						break;
+					}
 					gc_candidate_block_id = random_generator.Uniform_uint(0, block_no_per_plane - 1);
 					unsigned int repeat = 0;
 
 					//The selected gc block should have a minimum number of invalid pages
 					while ((pbke->Blocks[gc_candidate_block_id].Current_page_write_index < pages_no_per_block 
 						|| pbke->Blocks[gc_candidate_block_id].Invalid_page_count < random_pp_threshold
-						|| !is_safe_gc_wl_candidate(pbke, gc_candidate_block_id))
+						|| !eligible_candidate(gc_candidate_block_id))
 						&& repeat++ < block_no_per_plane) {
 						gc_candidate_block_id = random_generator.Uniform_uint(0, block_no_per_plane - 1);
 					}
 					break;
 				}
 				case SSD_Components::GC_Block_Selection_Policy_Type::FIFO:
+					if (temperature_placement) {
+						bool found = false;
+						std::queue<flash_block_ID_type> retained;
+						while (!pbke->Block_usage_history.empty()) {
+							const flash_block_ID_type id = pbke->Block_usage_history.front();
+							pbke->Block_usage_history.pop();
+							if (!found && pbke->Blocks[id].Current_page_write_index == pages_no_per_block
+								&& pbke->Blocks[id].Invalid_page_count > 0 && eligible_candidate(id)) {
+								gc_candidate_block_id = id;
+								found = true;
+							} else retained.push(id);
+						}
+						pbke->Block_usage_history.swap(retained);
+						if (!found) return;
+						break;
+					}
+					if (pbke->Block_usage_history.empty()) return;
 					gc_candidate_block_id = pbke->Block_usage_history.front();
 					pbke->Block_usage_history.pop();
 					break;
@@ -130,11 +245,17 @@ namespace SSD_Components
 					break;
 			}
 
-			//This should never happen, but we check it here for safty
-			if (pbke->Ongoing_erase_operations.find(gc_candidate_block_id) != pbke->Ongoing_erase_operations.end()) {
-				return;
-			}
-			
+			// Enforce safety after every selection policy, including bounded
+			// random searches and FIFO. A failed search must not select a
+			// different policy's fallback victim.
+			if (!eligible_candidate(gc_candidate_block_id)
+				|| pbke->Ongoing_erase_operations.count(gc_candidate_block_id) != 0) return;
+			if ((block_selection_policy == GC_Block_Selection_Policy_Type::RANDOM_P
+				|| block_selection_policy == GC_Block_Selection_Policy_Type::RANDOM_PP)
+				&& pbke->Blocks[gc_candidate_block_id].Current_page_write_index != pages_no_per_block) return;
+			if (block_selection_policy == GC_Block_Selection_Policy_Type::RANDOM_PP
+				&& pbke->Blocks[gc_candidate_block_id].Invalid_page_count < random_pp_threshold) return;
+
 			NVM::FlashMemory::Physical_Page_Address gc_candidate_address(plane_address);
 			gc_candidate_address.BlockID = gc_candidate_block_id;
 			Block_Pool_Slot_Type* block = &pbke->Blocks[gc_candidate_block_id];
@@ -144,49 +265,7 @@ namespace SSD_Components
 				return;
 			}
 			
-			//Run the state machine to protect against race condition
-			block_manager->GC_WL_started(gc_candidate_address);
-			pbke->Ongoing_erase_operations.insert(gc_candidate_block_id);
-			address_mapping_unit->Set_barrier_for_accessing_physical_block(gc_candidate_address);//Lock the block, so no user request can intervene while the GC is progressing
-			
-			//If there are ongoing requests targeting the candidate block, the gc execution should be postponed
-			if (block_manager->Can_execute_gc_wl(gc_candidate_address)) {
-				Stats::Total_gc_executions++;
-				tsu->Prepare_for_transaction_submit();
-
-				NVM_Transaction_Flash_ER* gc_erase_tr = new NVM_Transaction_Flash_ER(Transaction_Source_Type::GC_WL, pbke->Blocks[gc_candidate_block_id].Stream_id, gc_candidate_address);
-				//If there are some valid pages in block, then prepare flash transactions for page movement
-				if (block->Current_page_write_index - block->Invalid_page_count > 0) {
-					NVM_Transaction_Flash_RD* gc_read = NULL;
-					NVM_Transaction_Flash_WR* gc_write = NULL;
-					for (flash_page_ID_type pageID = 0; pageID < block->Current_page_write_index; pageID++) {
-						if (block_manager->Is_page_valid(block, pageID)) {
-							Stats::Total_page_movements_for_gc++;
-							gc_candidate_address.PageID = pageID;
-							if (use_copyback) {
-								gc_write = new NVM_Transaction_Flash_WR(Transaction_Source_Type::GC_WL, block->Stream_id, sector_no_per_page * SECTOR_SIZE_IN_BYTE,
-									NO_LPA, address_mapping_unit->Convert_address_to_ppa(gc_candidate_address), NULL, 0, NULL, 0, INVALID_TIME_STAMP);
-								gc_write->ExecutionMode = WriteExecutionModeType::COPYBACK;
-								tsu->Submit_transaction(gc_write);
-							} else {
-								gc_read = new NVM_Transaction_Flash_RD(Transaction_Source_Type::GC_WL, block->Stream_id, sector_no_per_page * SECTOR_SIZE_IN_BYTE,
-									NO_LPA, address_mapping_unit->Convert_address_to_ppa(gc_candidate_address), gc_candidate_address, NULL, 0, NULL, 0, INVALID_TIME_STAMP);
-								gc_write = new NVM_Transaction_Flash_WR(Transaction_Source_Type::GC_WL, block->Stream_id, sector_no_per_page * SECTOR_SIZE_IN_BYTE,
-									NO_LPA, NO_PPA, gc_candidate_address, NULL, 0, gc_read, 0, INVALID_TIME_STAMP);
-								gc_write->ExecutionMode = WriteExecutionModeType::SIMPLE;
-								gc_write->RelatedErase = gc_erase_tr;
-								gc_read->RelatedWrite = gc_write;
-								tsu->Submit_transaction(gc_read);//Only the read transaction would be submitted. The Write transaction is submitted when the read transaction is finished and the LPA of the target page is determined
-							}
-							gc_erase_tr->Page_movement_activities.push_back(gc_write);
-						}
-					}
-				}
-				block->Erase_transaction = gc_erase_tr;
-				tsu->Submit_transaction(gc_erase_tr);
-
-				tsu->Schedule();
-			}
+			Start_gc_wl(gc_candidate_address, false);
 		}
 	}
 }

@@ -5,6 +5,10 @@
 #include <cstdint>
 #include <queue>
 #include <set>
+#include <array>
+#include <vector>
+#include "Data_Temperature.h"
+#include "Stats.h"
 #include "../nvm_chip/flash_memory/FlashTypes.h"
 #include "../nvm_chip/flash_memory/Physical_Page_Address.h"
 #include "GC_and_WL_Unit_Base.h"
@@ -14,6 +18,7 @@ namespace SSD_Components
 {
 #define All_VALID_PAGE 0x0000000000000000ULL
 	class GC_and_WL_Unit_Base;
+	class FTL;
 	/*
 	* Block_Service_Status is used to impelement a state machine for each physical block in order to
 	* eliminate race conditions between GC page movements and normal user I/O requests.
@@ -41,6 +46,11 @@ namespace SSD_Components
 		bool Has_ongoing_gc_wl = false;
 		NVM_Transaction_Flash_ER* Erase_transaction;
 		bool Hot_block = false;//Used for hot/cold separation mentioned in the "On the necessity of hot and cold data identification to reduce the write amplification in flash-based SSDs", Perf. Eval., 2014.
+		// Independent of the legacy Hot_block flag; meaningful only when assigned.
+		bool Temperature_assigned = false;
+		Data_Temperature Temperature = Data_Temperature::COLD;
+		// At least one page was initialized directly at startup; persists to erase.
+		bool Initialized_by_preconditioning = false;
 		int Ongoing_user_read_count;
 		int Ongoing_user_program_count;
 		void Erase();
@@ -57,6 +67,10 @@ namespace SSD_Components
 		std::multimap<unsigned int, Block_Pool_Slot_Type*> Free_block_pool;
 		Block_Pool_Slot_Type** Data_wf, ** GC_wf; //The write frontier blocks for data and GC pages. MQSim adopts Double Write Frontier approach for user and GC writes which is shown very advantages in: B. Van Houdt, "On the necessity of hot and cold data identification to reduce the write amplification in flash - based SSDs", Perf. Eval., 2014
 		Block_Pool_Slot_Type** Translation_wf; //The write frontier blocks for translation GC pages
+		typedef std::array<Block_Pool_Slot_Type*, DATA_TEMPERATURE_COUNT> Temperature_Frontiers;
+		std::vector<Temperature_Frontiers> Temperature_data_wf, Temperature_gc_wf;
+		bool Temperature_gc_check_pending = false;
+		bool Is_active_write_frontier(flash_block_ID_type block_id, unsigned int stream_count) const;
 		std::queue<flash_block_ID_type> Block_usage_history;//A fifo queue that keeps track of flash blocks based on their usage history
 		std::set<flash_block_ID_type> Ongoing_erase_operations;
 		Block_Pool_Slot_Type* Get_a_free_block(stream_id_type stream_id, bool for_mapping_data);
@@ -73,12 +87,43 @@ namespace SSD_Components
 	public:
 		Flash_Block_Manager_Base(GC_and_WL_Unit_Base* gc_and_wl_unit, unsigned int max_allowed_block_erase_count, unsigned int total_concurrent_streams_no,
 			unsigned int channel_count, unsigned int chip_no_per_channel, unsigned int die_no_per_chip, unsigned int plane_no_per_die,
-			unsigned int block_no_per_plane, unsigned int page_no_per_block);
+			unsigned int block_no_per_plane, unsigned int page_no_per_block, bool temperature_aware_placement_enabled = false);
 		virtual ~Flash_Block_Manager_Base();
 		virtual void Allocate_block_and_page_in_plane_for_user_write(const stream_id_type streamID, NVM::FlashMemory::Physical_Page_Address& address) = 0;
 		virtual void Allocate_block_and_page_in_plane_for_gc_write(const stream_id_type streamID, NVM::FlashMemory::Physical_Page_Address& address) = 0;
+		// Reserve a frontier before invalidating an old page. No page is consumed
+		// and no synchronous GC is invoked here. False leaves bookkeeping intact.
+		virtual bool Reserve_data_write_frontier(stream_id_type stream_id, const NVM::FlashMemory::Physical_Page_Address& plane_address,
+			Data_Temperature temperature, bool is_for_gc) = 0;
+		// In enabled mode these overloads commit a successful reservation.
+		// Reserve and commit must occur synchronously, without yielding events.
+		virtual void Allocate_block_and_page_in_plane_for_user_write(stream_id_type stream_id, NVM::FlashMemory::Physical_Page_Address& address, Data_Temperature temperature) = 0;
+		virtual void Allocate_block_and_page_in_plane_for_gc_write(stream_id_type stream_id, NVM::FlashMemory::Physical_Page_Address& address, Data_Temperature temperature) = 0;
+		bool Is_temperature_aware_placement_enabled() const;
+		void Set_accounting_firmware(FTL* firmware);
+		Frontier_Accounting Get_frontier_accounting() const;
+		// Includes allocated programs awaiting completion and registered GC/WL erases.
+		// A negative stream selects the whole device, including legacy spare frontiers.
+		Pending_Physical_Work Get_pending_physical_work(int stream = -1) const;
+		std::uint64_t Get_pending_program_page_count() const { return pending_program_pages; }
+		bool Is_page_program_pending(const NVM::FlashMemory::Physical_Page_Address& address) const;
+		std::uint64_t Get_pending_read_page_count() const { return pending_read_pages; }
+		std::uint64_t Get_pending_erase_block_count() const;
+		bool Has_ongoing_gc_operations() const;
+		Frontier_Accounting Get_frontier_accounting(stream_id_type stream_id) const;
+		unsigned int Get_user_write_reserve_blocks() const;
+		static void Validate_temperature_geometry(unsigned int streams, unsigned int blocks_per_plane,
+			unsigned int pages_per_block, unsigned int gc_trigger_blocks);
+		static void Validate_temperature_live_capacity(unsigned int streams, unsigned int blocks_per_plane,
+			unsigned int pages_per_block, unsigned int gc_trigger_blocks, std::uint64_t maximum_live_pages);
+		void Validate_preconditioning_capacity(const NVM::FlashMemory::Physical_Page_Address& plane_address,
+			std::uint64_t data_blocks, std::uint64_t translation_replacements) const;
+		bool User_write_capacity_available(const NVM::FlashMemory::Physical_Page_Address& plane_address) const;
+		unsigned int Get_gc_pool_size(const NVM::FlashMemory::Physical_Page_Address& plane_address) const;
+		bool Is_active_write_frontier(const NVM::FlashMemory::Physical_Page_Address& block_address) const;
 		virtual void Allocate_block_and_page_in_plane_for_translation_write(const stream_id_type streamID, NVM::FlashMemory::Physical_Page_Address& address, bool is_for_gc) = 0;
 		virtual void Allocate_Pages_in_block_and_invalidate_remaining_for_preconditioning(const stream_id_type stream_id, const NVM::FlashMemory::Physical_Page_Address& plane_address, std::vector<NVM::FlashMemory::Physical_Page_Address>& page_addresses) = 0;
+		virtual void Allocate_translation_page_for_preconditioning(stream_id_type stream_id, NVM::FlashMemory::Physical_Page_Address& address) = 0;
 		virtual void Invalidate_page_in_block(const stream_id_type streamID, const NVM::FlashMemory::Physical_Page_Address& address) = 0;
 		virtual void Invalidate_page_in_block_for_preconditioning(const stream_id_type streamID, const NVM::FlashMemory::Physical_Page_Address& address) = 0;
 		virtual void Add_erased_block_to_pool(const NVM::FlashMemory::Physical_Page_Address& address) = 0;
@@ -107,6 +152,13 @@ namespace SSD_Components
 		unsigned int plane_no_per_die;
 		unsigned int block_no_per_plane;
 		unsigned int pages_no_per_block;
+		bool temperature_aware_placement_enabled;
+		FTL* accounting_firmware = nullptr; // Non-owning; device owns firmware.
+		std::uint64_t pending_program_pages = 0;
+		std::set<std::uint64_t> pending_program_addresses;
+		std::uint64_t Page_key(const NVM::FlashMemory::Physical_Page_Address& address) const;
+		std::uint64_t pending_read_pages = 0;
+		Frontier_Accounting Get_frontier_accounting_range(unsigned int first_stream, unsigned int end_stream) const;
 		void program_transaction_issued(const NVM::FlashMemory::Physical_Page_Address& page_address);//Updates the block bookkeeping record
 	};
 }

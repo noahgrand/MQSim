@@ -38,6 +38,8 @@ namespace SSD_Components
 	class GC_and_WL_Unit_Base : public MQSimEngine::Sim_Object
 	{
 	public:
+		void Begin_measurement_drain() { measurement_draining = true; }
+		virtual std::uint64_t Get_pending_check_count() const { return 0; }
 		GC_and_WL_Unit_Base(const sim_object_id_type& id, 
 			Address_Mapping_Unit_Base* address_mapping_unit, Flash_Block_Manager_Base* block_manager, TSU_Base* tsu, NVM_PHY_ONFI* flash_controller,
 			GC_Block_Selection_Policy_Type block_selection_policy, double gc_threshold,	bool preemptible_gc_enabled, double gc_hard_threshold,
@@ -45,6 +47,7 @@ namespace SSD_Components
 			unsigned int block_no_per_plane, unsigned int page_no_per_block, unsigned int sector_no_per_page,
 			bool use_copyback, double rho, unsigned int max_ongoing_gc_reqs_per_plane,
 			bool dynamic_wearleveling_enabled, bool static_wearleveling_enabled, unsigned int static_wearleveling_threshold, int seed);
+		virtual ~GC_and_WL_Unit_Base() = default;
 		void Setup_triggers();
 		void Start_simulation();
 		void Validate_simulation_config();
@@ -69,12 +72,17 @@ namespace SSD_Components
 		double gc_threshold;//As the ratio of free pages to the total number of physical pages
 		unsigned int block_pool_gc_threshold;
 		static void handle_transaction_serviced_signal_from_PHY(NVM_Transaction_Flash* transaction);
-		bool is_safe_gc_wl_candidate(const PlaneBookKeepingType* pbke, const flash_block_ID_type gc_wl_candidate_block_id);//Checks if block_address is a safe candidate for gc execution, i.e., 1) it is not a write frontier, and 2) there is no ongoing program operation
+		void Start_gc_wl(const NVM::FlashMemory::Physical_Page_Address& block_address, bool is_wear_leveling);
+		void Submit_page_movements(NVM_Transaction_Flash_ER* erase);
+		// Excludes every active frontier, free blocks, pending programs, and
+		// already selected victims. Outstanding reads defer movement after locking.
+		bool is_safe_gc_wl_candidate(const PlaneBookKeepingType* pbke, const flash_block_ID_type gc_wl_candidate_block_id);
 		bool check_static_wl_required(const NVM::FlashMemory::Physical_Page_Address plane_address);
 		void run_static_wearleveling(const NVM::FlashMemory::Physical_Page_Address plane_address);
 		bool use_copyback;
 		bool dynamic_wearleveling_enabled;
 		bool static_wearleveling_enabled;
+		bool measurement_draining = false;
 		unsigned int static_wearleveling_threshold;
 
 		//Used to implement: "Preemptible I/O Scheduling of Garbage Collection for Solid State Drives", TCAD 2013.

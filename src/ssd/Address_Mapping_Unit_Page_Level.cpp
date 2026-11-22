@@ -1,6 +1,8 @@
 #include <cmath>
 #include <assert.h>
 #include <stdexcept>
+#include <limits>
+#include <tuple>
 
 #include "Address_Mapping_Unit_Page_Level.h"
 #include "Stats.h"
@@ -8,15 +10,98 @@
 
 namespace SSD_Components
 {
+	namespace
+	{
+		// Dry-run the existing distribution adjustment, rounding, and clamping.
+		// Keep its iteration order (including its shrinking valid-page bin) so
+		// enabled preconditioning changes block labels, not initial occupancy.
+		std::vector<unsigned int> Plan_preconditioning_blocks(const std::vector<double>& distribution,
+			unsigned int pages_per_block, unsigned int block_goal, std::size_t lpa_count)
+		{
+			if (distribution.size() != static_cast<std::size_t>(pages_per_block) + 1) {
+				throw std::invalid_argument("Preconditioning distribution must cover every valid-page count");
+			}
+			if (block_goal == 0) {
+				if (lpa_count != 0) throw std::invalid_argument("No blocks budgeted for preconditioning LPAs");
+				return {};
+			}
+			if (lpa_count > static_cast<std::uint64_t>(block_goal) * pages_per_block) {
+				throw std::invalid_argument("Initial occupancy exceeds the preconditioning block budget");
+			}
+			double model_average = 0;
+			std::vector<double> adjusted;
+			for (unsigned int i = 0; i <= pages_per_block; i++) {
+				if (!std::isfinite(distribution[i]) || distribution[i] < 0 || distribution[i] > 1.001) {
+					throw std::invalid_argument("Invalid preconditioning probability");
+				}
+				model_average += distribution[i] * double(i) / double(pages_per_block);
+				adjusted.push_back(distribution[i]);
+			}
+			const double real_average = double(lpa_count) / (block_goal * pages_per_block);
+			if (std::abs(model_average - real_average) * pages_per_block > 0.9999) {
+				int displacement = int((real_average - model_average) * pages_per_block);
+				if (std::abs(displacement) > static_cast<int>(pages_per_block)) {
+					throw std::invalid_argument("Preconditioning distribution displacement exceeds a block");
+				}
+				if (displacement > 0) {
+					for (int i = 0; i < displacement; i++) adjusted[i] = 0;
+					for (int i = displacement; i < int(pages_per_block); i++) adjusted[i] = distribution[i - displacement];
+				} else {
+					displacement *= -1;
+					for (int i = 0; i < int(pages_per_block) - displacement; i++) adjusted[i] = distribution[i + displacement];
+					for (int i = int(pages_per_block) - displacement; i < int(pages_per_block); i++) adjusted[i] = 0;
+				}
+			}
+			std::uint64_t total_valid_pages = 0;
+			for (int valid = pages_per_block; valid >= 0; valid--) {
+				total_valid_pages += valid * static_cast<std::uint64_t>(adjusted[valid] * block_goal);
+			}
+			std::uint64_t pages_need_ppa = lpa_count > total_valid_pages ? lpa_count - total_valid_pages : 0;
+			unsigned int remaining_blocks = block_goal;
+			std::size_t remaining_lpas = lpa_count;
+			std::vector<unsigned int> plan;
+			for (int valid = pages_per_block; valid >= 0; valid--) {
+				std::uint64_t blocks = static_cast<std::uint64_t>(adjusted[valid] * block_goal);
+				if (blocks > 0 && pages_need_ppa > 0) {
+					if (valid == 0) throw std::invalid_argument("Preconditioning distribution cannot place remaining LPAs");
+					blocks += pages_need_ppa / valid + (pages_need_ppa % valid != 0 ? 1 : 0);
+					pages_need_ppa = 0;
+				}
+				if (blocks > remaining_blocks) blocks = remaining_blocks;
+				remaining_blocks -= static_cast<unsigned int>(blocks);
+				for (std::uint64_t block = 0; block < blocks; block++) {
+					if (remaining_lpas < static_cast<std::size_t>(valid)) valid = static_cast<int>(remaining_lpas);
+					plan.push_back(static_cast<unsigned int>(valid));
+					remaining_lpas -= valid;
+				}
+			}
+			if (remaining_lpas != 0) throw std::invalid_argument("Preconditioning distribution cannot assign every LPA");
+			return plan;
+		}
+	}
+
 	Cached_Mapping_Table::Cached_Mapping_Table(unsigned int capacity) : capacity(capacity)
 	{
 	}
 
+	std::vector<std::pair<stream_id_type, LPA_type>> Cached_Mapping_Table::Get_dirty_entries() const
+	{
+		std::vector<std::pair<stream_id_type, LPA_type>> entries;
+		for (const auto& slot : lruList)
+			if (slot.second->Status == CMTEntryStatus::VALID && slot.second->Dirty)
+				entries.emplace_back(slot.second->Stream_id, UNIQUE_KEY_TO_LPN(slot.second->Stream_id, slot.first));
+		return entries;
+	}
+
+	std::uint64_t Cached_Mapping_Table::Get_waiting_entry_count() const
+	{
+		std::uint64_t count = 0;
+		for (const auto& slot : addressMap) if (slot.second->Status == CMTEntryStatus::WAITING) ++count;
+		return count;
+	}
+
 	Cached_Mapping_Table::~Cached_Mapping_Table()
 	{
-		std::unordered_map<LPA_type, CMTSlotType*> addressMap;
-		std::list<std::pair<LPA_type, CMTSlotType*>> lruList;
-
 		auto entry = addressMap.begin();
 		while (entry != addressMap.end()) {
 			delete (*entry).second;
@@ -170,7 +255,7 @@ namespace SSD_Components
 		flash_channel_ID_type* channel_ids, unsigned int channel_no, flash_chip_ID_type* chip_ids, unsigned int chip_no,
 		flash_die_ID_type* die_ids, unsigned int die_no, flash_plane_ID_type* plane_ids, unsigned int plane_no,
 		PPA_type total_physical_sectors_no, LHA_type total_logical_sectors_no, unsigned int sectors_no_per_page) :
-		CMT_entry_size(cmt_entry_size), Translation_entries_per_page(no_of_translation_entries_per_page), No_of_inserted_entries_in_preconditioning(0),
+		CMT_entry_size(cmt_entry_size), Translation_entries_per_page(no_of_translation_entries_per_page), Owns_CMT(CMT == NULL), No_of_inserted_entries_in_preconditioning(0),
 		PlaneAllocationScheme(PlaneAllocationScheme), Channel_no(channel_no), Chip_no(chip_no), Die_no(die_no), Plane_no(plane_no)
 	{
 		Total_physical_pages_no = total_physical_sectors_no / sectors_no_per_page;
@@ -213,9 +298,10 @@ namespace SSD_Components
 			this->CMT = CMT;
 		}
 
-		Total_translation_pages_no = MVPN_type(Total_logical_pages_no / Translation_entries_per_page);
-		GlobalTranslationDirectory = new GTDEntryType[Total_translation_pages_no + 1];
-		for (MVPN_type i = 0; i <= Total_translation_pages_no; i++) {
+		Total_translation_pages_no = MVPN_type(Total_logical_pages_no / Translation_entries_per_page
+			+ (Total_logical_pages_no % Translation_entries_per_page != 0 ? 1 : 0));
+		GlobalTranslationDirectory = new GTDEntryType[Total_translation_pages_no];
+		for (MVPN_type i = 0; i < Total_translation_pages_no; i++) {
 			GlobalTranslationDirectory[i].MPPN = (MPPN_type)NO_MPPN;
 			GlobalTranslationDirectory[i].TimeStamp = INVALID_TIME_STAMP;
 		}
@@ -223,7 +309,7 @@ namespace SSD_Components
 
 	AddressMappingDomain::~AddressMappingDomain()
 	{
-		delete CMT;
+		if (Owns_CMT) delete CMT;
 		delete[] GlobalMappingTable;
 		delete[] GlobalTranslationDirectory;
 
@@ -304,13 +390,13 @@ namespace SSD_Components
 		_my_instance = this;
 		domains = new AddressMappingDomain*[no_of_input_streams];
 
-		Write_transactions_for_overfull_planes = new std::set<NVM_Transaction_Flash_WR*>***[channel_count];
+		Transactions_for_overfull_planes = new std::set<NVM_Transaction_Flash*>***[channel_count];
 		for (unsigned int channel_id = 0; channel_id < channel_count; channel_id++) {
-			Write_transactions_for_overfull_planes[channel_id] = new std::set<NVM_Transaction_Flash_WR*>**[chip_no_per_channel];
+			Transactions_for_overfull_planes[channel_id] = new std::set<NVM_Transaction_Flash*>**[chip_no_per_channel];
 			for (unsigned int chip_id = 0; chip_id < chip_no_per_channel; chip_id++) {
-				Write_transactions_for_overfull_planes[channel_id][chip_id] = new std::set<NVM_Transaction_Flash_WR*>*[die_no_per_chip];
+				Transactions_for_overfull_planes[channel_id][chip_id] = new std::set<NVM_Transaction_Flash*>*[die_no_per_chip];
 				for (unsigned int die_id = 0; die_id < die_no_per_chip; die_id++) {
-					Write_transactions_for_overfull_planes[channel_id][chip_id][die_id] = new std::set<NVM_Transaction_Flash_WR*>[plane_no_per_die];
+					Transactions_for_overfull_planes[channel_id][chip_id][die_id] = new std::set<NVM_Transaction_Flash*>[plane_no_per_die];
 				}
 			}
 		}
@@ -329,13 +415,12 @@ namespace SSD_Components
 			GTD_entry_size = (unsigned int)std::ceil((std::log2(total_physical_pages_no) + sector_no_per_page) / 8);
 			no_of_translation_entries_per_page = (SectorsPerPage * SECTOR_SIZE_IN_BYTE) / GTD_entry_size;
 
-			Cached_Mapping_Table* sharedCMT = NULL;
 			unsigned int per_stream_cmt_capacity = 0;
 			cmt_capacity = cmt_capacity_in_byte / CMT_entry_size;
 			switch (sharing_mode) {
 				case CMT_Sharing_Mode::SHARED:
 					per_stream_cmt_capacity = cmt_capacity;
-					sharedCMT = new Cached_Mapping_Table(cmt_capacity);
+					if (shared_cmt == NULL) shared_cmt = new Cached_Mapping_Table(cmt_capacity);
 					break;
 				case CMT_Sharing_Mode::EQUAL_SIZE_PARTITIONING:
 					per_stream_cmt_capacity = cmt_capacity / no_of_input_streams;
@@ -343,6 +428,8 @@ namespace SSD_Components
 			}
 
 
+			if (!ideal_mapping_table && per_stream_cmt_capacity == 0)
+				throw std::invalid_argument("CMT capacity must hold at least one entry in every mapping-cache partition");
 			channel_ids = new flash_channel_ID_type[stream_channel_ids[domainID].size()];
 			for (unsigned int i = 0; i < stream_channel_ids[domainID].size(); i++) {
 				if (stream_channel_ids[domainID][i] < channel_count) {
@@ -380,7 +467,7 @@ namespace SSD_Components
 			}
 
 			domains[domainID] = new AddressMappingDomain(per_stream_cmt_capacity, CMT_entry_size, no_of_translation_entries_per_page,
-				sharedCMT,
+				shared_cmt,
 				PlaneAllocationScheme,
 				channel_ids, (unsigned int)(stream_channel_ids[domainID].size()), chip_ids, (unsigned int)(stream_chip_ids[domainID].size()), die_ids, 
 				(unsigned int)(stream_die_ids[domainID].size()), plane_ids, (unsigned int)(stream_plane_ids[domainID].size()),
@@ -399,12 +486,56 @@ namespace SSD_Components
 			delete domains[i];
 		}
 		delete[] domains;
+		delete shared_cmt;
+		// Transactions themselves remain owned by user requests/GC dependencies.
+		for (unsigned int channel = 0; channel < channel_count; channel++) {
+			for (unsigned int chip = 0; chip < chip_no_per_channel; chip++) {
+				for (unsigned int die = 0; die < die_no_per_chip; die++) {
+					delete[] Transactions_for_overfull_planes[channel][chip][die];
+				}
+				delete[] Transactions_for_overfull_planes[channel][chip];
+			}
+			delete[] Transactions_for_overfull_planes[channel];
+		}
+		delete[] Transactions_for_overfull_planes;
 	}
 
 	void Address_Mapping_Unit_Page_Level::Setup_triggers()
 	{
 		Sim_Object::Setup_triggers();
 		flash_controller->ConnectToTransactionServicedSignal(handle_transaction_serviced_signal_from_PHY);
+	}
+
+	Mapping_Drain_State Address_Mapping_Unit_Page_Level::Get_drain_state() const
+	{
+		Mapping_Drain_State state;
+		state.Available = true;
+		std::set<const Cached_Mapping_Table*> visited;
+		for (unsigned int stream = 0; stream < no_of_input_streams; ++stream) {
+			const auto domain = domains[stream];
+			if (!ideal_mapping_table && visited.insert(domain->CMT).second) {
+				state.Dirty_entries += domain->CMT->Get_dirty_entries().size();
+				state.Reserved_entries += domain->CMT->Get_waiting_entry_count();
+			}
+			state.Waiting_transactions += domain->Waiting_unmapped_read_transactions.size() + domain->Waiting_unmapped_program_transactions.size()
+				+ domain->Read_transactions_behind_LPA_barrier.size() + domain->Write_transactions_behind_LPA_barrier.size();
+			state.Mapping_operations += domain->ArrivingMappingEntries.size() + domain->DepartingMappingEntries.size()
+				+ domain->MVPN_read_transactions_waiting_behind_barrier.size() + domain->MVPN_write_transaction_waiting_behind_barrier.size();
+			state.Barriers += domain->Locked_LPAs.size() + domain->Locked_MVPNs.size();
+		}
+		return state;
+	}
+
+	bool Address_Mapping_Unit_Page_Level::Flush_one_dirty_mapping_page()
+	{
+		if (ideal_mapping_table) return false;
+		for (unsigned int stream = 0; stream < no_of_input_streams; ++stream) {
+			const auto entries = domains[stream]->CMT->Get_dirty_entries();
+			if (entries.empty()) continue;
+			generate_flash_writeback_request_for_mapping_data(entries.front().first, entries.front().second);
+			return true;
+		}
+		return false;
 	}
 
 	void Address_Mapping_Unit_Page_Level::Start_simulation()
@@ -422,20 +553,42 @@ namespace SSD_Components
 
 	void Address_Mapping_Unit_Page_Level::Store_mapping_table_on_flash_at_start()
 	{
-		if (mapping_table_stored_on_flash) {
-			return;
+		if (mapping_table_stored_on_flash) return;
+		NVM_Transaction_Flash_WR dummy(Transaction_Source_Type::MAPPING, 0, 0, NO_LPA, 0, NULL, 0, NULL, 0, 0);
+		if (block_manager->Is_temperature_aware_placement_enabled()) {
+			// Plan every stream's eager translation-frontier replacement before
+			// changing any mapping entry or consuming a block.
+			typedef std::tuple<flash_channel_ID_type, flash_chip_ID_type, flash_die_ID_type, flash_plane_ID_type> Plane_key;
+			std::map<Plane_key, std::vector<std::uint64_t>> page_counts;
+			for (unsigned int stream = 0; stream < no_of_input_streams; stream++) {
+				dummy.Stream_id = stream;
+				for (MVPN_type page = 0; page < domains[stream]->Total_translation_pages_no; page++) {
+					dummy.LPA = page;
+					allocate_plane_for_translation_write(&dummy);
+					auto& counts = page_counts[std::make_tuple(dummy.Address.ChannelID, dummy.Address.ChipID, dummy.Address.DieID, dummy.Address.PlaneID)];
+					if (counts.empty()) counts.resize(no_of_input_streams, 0);
+					++counts[stream];
+				}
+			}
+			for (const auto& entry : page_counts) {
+				NVM::FlashMemory::Physical_Page_Address address(std::get<0>(entry.first), std::get<1>(entry.first), std::get<2>(entry.first), std::get<3>(entry.first));
+				const auto plane = block_manager->Get_plane_bookkeeping_entry(address);
+				std::uint64_t replacements = 0;
+				for (unsigned int stream = 0; stream < no_of_input_streams; stream++) {
+					replacements += (plane->Translation_wf[stream]->Current_page_write_index + entry.second[stream]) / pages_no_per_block;
+				}
+				block_manager->Validate_preconditioning_capacity(address, 0, replacements);
+			}
 		}
-		//Since address translation functions work on flash transactions
-		NVM_Transaction_Flash_WR* dummy_tr = new NVM_Transaction_Flash_WR(Transaction_Source_Type::MAPPING, 0, 0,
-			NO_LPA, 0, NULL, 0, NULL, 0, 0);
-
-		for (unsigned int stream_id = 0; stream_id < no_of_input_streams; stream_id++) {
-			dummy_tr->Stream_id = stream_id;
-			for (MVPN_type translation_page_id = 0; translation_page_id < domains[stream_id]->Total_translation_pages_no; translation_page_id++) {
-				dummy_tr->LPA = (LPA_type)translation_page_id;
-				allocate_plane_for_translation_write(dummy_tr);
-				allocate_page_in_plane_for_translation_write(dummy_tr, (MVPN_type)dummy_tr->LPA, false);
-				flash_controller->Change_flash_page_status_for_preconditioning(dummy_tr->Address, dummy_tr->LPA);
+		for (unsigned int stream = 0; stream < no_of_input_streams; stream++) {
+			dummy.Stream_id = stream;
+			for (MVPN_type page = 0; page < domains[stream]->Total_translation_pages_no; page++) {
+				dummy.LPA = page;
+				allocate_plane_for_translation_write(&dummy);
+				block_manager->Allocate_translation_page_for_preconditioning(stream, dummy.Address);
+				domains[stream]->GlobalTranslationDirectory[page].MPPN = static_cast<MPPN_type>(Convert_address_to_ppa(dummy.Address));
+				domains[stream]->GlobalTranslationDirectory[page].TimeStamp = CurrentTimeStamp;
+				flash_controller->Change_flash_page_status_for_preconditioning(dummy.Address, dummy.LPA);
 			}
 		}
 		mapping_table_stored_on_flash = true;
@@ -552,6 +705,16 @@ namespace SSD_Components
 					Stats::writeTR_CMT_miss++;
 					Stats::writeTR_CMT_miss_per_stream[stream_id]++;
 				}
+				// Resolving a miss can evict a dirty CMT entry and synchronously
+				// start GC while writing its translation page. That GC may lock
+				// this LPA after the caller's original barrier check. Retain the
+				// request behind the new barrier before any destination allocation
+				// or old-page invalidation; completion retries normal translation.
+				if (is_lpa_locked_for_gc(stream_id, transaction->LPA)) {
+					transaction->Physical_address_determined = false;
+					manage_user_transaction_facing_barrier(transaction);
+					return false;
+				}
 				if (translate_lpa_to_ppa(stream_id, transaction)) {
 					return true;
 				} else {
@@ -588,6 +751,7 @@ namespace SSD_Components
 		if (transaction->Type == Transaction_Type::READ) {
 			if (ppa == NO_PPA) {
 				ppa = online_create_entry_for_reads(transaction->LPA, streamID, transaction->Address, ((NVM_Transaction_Flash_RD*)transaction)->read_sectors_bitmap);
+				if (ppa == NO_PPA) return false;
 			}
 			transaction->PPA = ppa;
 			Convert_ppa_to_address(transaction->PPA, transaction->Address);
@@ -598,29 +762,41 @@ namespace SSD_Components
 		} else {//This is a write transaction
 			allocate_plane_for_user_write((NVM_Transaction_Flash_WR*)transaction);
 			//there are too few free pages remaining only for GC
-			if (ftl->GC_and_WL_Unit->Stop_servicing_writes(transaction->Address)){
+			if (!block_manager->Is_temperature_aware_placement_enabled()
+				&& ftl->GC_and_WL_Unit->Stop_servicing_writes(transaction->Address)){
 				return false;
 			}
-			allocate_page_in_plane_for_user_write((NVM_Transaction_Flash_WR*)transaction, false);
+			// Host writes and cache writebacks share this allocation point. The
+			// source enum does not identify a new host write or update history.
+			const Data_Temperature temperature = block_manager->Is_temperature_aware_placement_enabled()
+				? ftl->Get_temperature(transaction->Stream_id, transaction->LPA) : Data_Temperature::COLD;
+			if (!allocate_page_in_plane_for_user_write((NVM_Transaction_Flash_WR*)transaction, false, temperature)) {
+				return false;
+			}
 			transaction->Physical_address_determined = true;
 			
 			return true;
 		}
 	}
 	
+	unsigned int Address_Mapping_Unit_Page_Level::Get_preconditioning_block_goal(const NVM::FlashMemory::Physical_Page_Address& address) const
+	{
+		const unsigned int guard = ftl->GC_and_WL_Unit->Get_minimum_number_of_free_pages_before_GC() / 2;
+		const double share = Utils::Logical_Address_Partitioning_Unit::Get_share_of_physcial_pages_in_plane(address.ChannelID, address.ChipID, address.DieID, address.PlaneID);
+		if (guard >= block_no_per_plane || !std::isfinite(share) || share < 0 || share > 1) {
+			throw std::invalid_argument("Invalid physical block budget for temperature-aware preconditioning");
+		}
+		return static_cast<unsigned int>(double(block_no_per_plane - guard) * share);
+	}
+
 	void Address_Mapping_Unit_Page_Level::Allocate_address_for_preconditioning(const stream_id_type stream_id, std::map<LPA_type, page_status_type>& lpa_list, std::vector<double>& steady_state_distribution)
 	{
-		int idx = 0;
-		std::vector<LPA_type>**** assigned_lpas = new std::vector<LPA_type>***[channel_count];
-		for (unsigned int channel_cntr = 0; channel_cntr < channel_count; channel_cntr++) {
-			assigned_lpas[channel_cntr] = new std::vector<LPA_type>**[chip_no_per_channel];
-			for (unsigned int chip_cntr = 0; chip_cntr < chip_no_per_channel; chip_cntr++) {
-				assigned_lpas[channel_cntr][chip_cntr] = new std::vector<LPA_type>*[die_no_per_chip];
-				for (unsigned int die_cntr = 0; die_cntr < die_no_per_chip; die_cntr++) {
-					assigned_lpas[channel_cntr][chip_cntr][die_cntr] = new std::vector<LPA_type>[plane_no_per_die];
-				}
-			}
-		}
+		typedef std::vector<LPA_type> Page_list;
+		typedef std::vector<Page_list> Plane_lists;
+		typedef std::vector<Plane_lists> Die_lists;
+		typedef std::vector<Die_lists> Chip_lists;
+		std::vector<Chip_lists> assigned_lpas(channel_count,
+			Chip_lists(chip_no_per_channel, Die_lists(die_no_per_chip, Plane_lists(plane_no_per_die))));
 
 		//First: distribute LPAs to planes
 		NVM::FlashMemory::Physical_Page_Address plane_address;
@@ -642,119 +818,154 @@ namespace SSD_Components
 			}
 		}
 
-		//Second: distribute LPAs within planes based on the steady-state status of blocks
-		//unsigned int safe_guard_band = ftl->GC_and_WL_Unit->Get_minimum_number_of_free_pages_before_GC();
-		for (unsigned int channel_cntr = 0; channel_cntr < domains[stream_id]->Channel_no; channel_cntr++) {
-			for (unsigned int chip_cntr = 0; chip_cntr < domains[stream_id]->Chip_no; chip_cntr++) {
-				for (unsigned int die_cntr = 0; die_cntr < domains[stream_id]->Die_no; die_cntr++) {
-					for (unsigned int plane_cntr = 0; plane_cntr < domains[stream_id]->Plane_no; plane_cntr++) {
-						plane_address.ChannelID = domains[stream_id]->Channel_ids[channel_cntr];
-						plane_address.ChipID = domains[stream_id]->Chip_ids[chip_cntr];
-						plane_address.DieID = domains[stream_id]->Die_ids[die_cntr];
-						plane_address.PlaneID = domains[stream_id]->Plane_ids[plane_cntr];
-
-						unsigned int physical_block_consumption_goal = (unsigned int)(double(block_no_per_plane - ftl->GC_and_WL_Unit->Get_minimum_number_of_free_pages_before_GC() / 2)
-							* Utils::Logical_Address_Partitioning_Unit::Get_share_of_physcial_pages_in_plane(plane_address.ChannelID, plane_address.ChipID, plane_address.DieID, plane_address.PlaneID));
-
-						//Adjust the average
-						double model_average = 0;
-						std::vector<double> adjusted_steady_state_distribution;
-						//Check if probability distribution is correct 
-						for (unsigned int i = 0; i <= pages_no_per_block; i++) {
-							model_average += steady_state_distribution[i] * double(i) / double(pages_no_per_block);
-							adjusted_steady_state_distribution.push_back(steady_state_distribution[i]);
+		if (block_manager->Is_temperature_aware_placement_enabled()) {
+			struct Plane_plan {
+				NVM::FlashMemory::Physical_Page_Address address;
+				std::vector<unsigned int> valid_pages;
+			};
+			std::vector<Plane_plan> plans;
+			typedef std::tuple<flash_channel_ID_type, flash_chip_ID_type, flash_die_ID_type, flash_plane_ID_type> Plane_key;
+			std::set<Plane_key> planned_planes;
+			// Dry-run all planes for this stream before initializing any data.
+			for (unsigned int channel = 0; channel < domains[stream_id]->Channel_no; channel++) {
+				for (unsigned int chip = 0; chip < domains[stream_id]->Chip_no; chip++) {
+					for (unsigned int die = 0; die < domains[stream_id]->Die_no; die++) {
+						for (unsigned int plane = 0; plane < domains[stream_id]->Plane_no; plane++) {
+							Plane_plan plan;
+							plan.address = NVM::FlashMemory::Physical_Page_Address(domains[stream_id]->Channel_ids[channel],
+								domains[stream_id]->Chip_ids[chip], domains[stream_id]->Die_ids[die], domains[stream_id]->Plane_ids[plane]);
+							const auto& address = plan.address;
+							if (!planned_planes.insert(std::make_tuple(address.ChannelID, address.ChipID, address.DieID, address.PlaneID)).second) {
+								throw std::invalid_argument("Duplicate physical plane in preconditioning geometry");
+							}
+							plan.valid_pages = Plan_preconditioning_blocks(steady_state_distribution, pages_no_per_block,
+								Get_preconditioning_block_goal(address), assigned_lpas[address.ChannelID][address.ChipID][address.DieID][address.PlaneID].size());
+							block_manager->Validate_preconditioning_capacity(address, plan.valid_pages.size(), 0);
+							plans.push_back(plan);
 						}
-						double real_average = double(assigned_lpas[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID].size()) / (physical_block_consumption_goal * pages_no_per_block);
-						if (std::abs(model_average - real_average) * pages_no_per_block > 0.9999) {
-							int displacement_index = int((real_average - model_average) * pages_no_per_block);
-							if (displacement_index > 0) {
-								for (int i = 0; i < displacement_index; i++) {
-									adjusted_steady_state_distribution[i] = 0;
-								}
-								for (int i = displacement_index; i < int(pages_no_per_block); i++) {
-									adjusted_steady_state_distribution[i] = steady_state_distribution[i - displacement_index];
-								}
-							} else {
-								displacement_index *= -1;
-								for (int i = 0; i < int(pages_no_per_block) - displacement_index; i++) {
-									adjusted_steady_state_distribution[i] = steady_state_distribution[i + displacement_index];
-								}
-								for (int i = int(pages_no_per_block) - displacement_index; i < int(pages_no_per_block); i++) {
-									adjusted_steady_state_distribution[i] = 0;
+					}
+				}
+			}
+			for (const auto& plan : plans) {
+				const auto& plane = plan.address;
+				auto& lpas = assigned_lpas[plane.ChannelID][plane.ChipID][plane.DieID][plane.PlaneID];
+				for (const auto valid_pages : plan.valid_pages) {
+					std::vector<NVM::FlashMemory::Physical_Page_Address> addresses(valid_pages, plane);
+					block_manager->Allocate_Pages_in_block_and_invalidate_remaining_for_preconditioning(stream_id, plane, addresses);
+					for (const auto& address : addresses) {
+						const LPA_type lpa = lpas.back();
+						lpas.pop_back();
+						flash_controller->Change_memory_status_preconditioning(&address, &lpa);
+						domains[stream_id]->GlobalMappingTable[lpa].PPA = Convert_address_to_ppa(address);
+						domains[stream_id]->GlobalMappingTable[lpa].WrittenStateBitmap = lpa_list.find(lpa)->second;
+						domains[stream_id]->GlobalMappingTable[lpa].TimeStamp = 0;
+					}
+				}
+			}
+		} else {
+			//Second: distribute LPAs within planes based on the steady-state status of blocks
+			//unsigned int safe_guard_band = ftl->GC_and_WL_Unit->Get_minimum_number_of_free_pages_before_GC();
+			for (unsigned int channel_cntr = 0; channel_cntr < domains[stream_id]->Channel_no; channel_cntr++) {
+				for (unsigned int chip_cntr = 0; chip_cntr < domains[stream_id]->Chip_no; chip_cntr++) {
+					for (unsigned int die_cntr = 0; die_cntr < domains[stream_id]->Die_no; die_cntr++) {
+						for (unsigned int plane_cntr = 0; plane_cntr < domains[stream_id]->Plane_no; plane_cntr++) {
+							plane_address.ChannelID = domains[stream_id]->Channel_ids[channel_cntr];
+							plane_address.ChipID = domains[stream_id]->Chip_ids[chip_cntr];
+							plane_address.DieID = domains[stream_id]->Die_ids[die_cntr];
+							plane_address.PlaneID = domains[stream_id]->Plane_ids[plane_cntr];
+
+							unsigned int physical_block_consumption_goal = (unsigned int)(double(block_no_per_plane - ftl->GC_and_WL_Unit->Get_minimum_number_of_free_pages_before_GC() / 2)
+								* Utils::Logical_Address_Partitioning_Unit::Get_share_of_physcial_pages_in_plane(plane_address.ChannelID, plane_address.ChipID, plane_address.DieID, plane_address.PlaneID));
+
+							//Adjust the average
+							double model_average = 0;
+							std::vector<double> adjusted_steady_state_distribution;
+							//Check if probability distribution is correct
+							for (unsigned int i = 0; i <= pages_no_per_block; i++) {
+								model_average += steady_state_distribution[i] * double(i) / double(pages_no_per_block);
+								adjusted_steady_state_distribution.push_back(steady_state_distribution[i]);
+							}
+							double real_average = double(assigned_lpas[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID].size()) / (physical_block_consumption_goal * pages_no_per_block);
+							if (std::abs(model_average - real_average) * pages_no_per_block > 0.9999) {
+								int displacement_index = int((real_average - model_average) * pages_no_per_block);
+								if (displacement_index > 0) {
+									for (int i = 0; i < displacement_index; i++) {
+										adjusted_steady_state_distribution[i] = 0;
+									}
+									for (int i = displacement_index; i < int(pages_no_per_block); i++) {
+										adjusted_steady_state_distribution[i] = steady_state_distribution[i - displacement_index];
+									}
+								} else {
+									displacement_index *= -1;
+									for (int i = 0; i < int(pages_no_per_block) - displacement_index; i++) {
+										adjusted_steady_state_distribution[i] = steady_state_distribution[i + displacement_index];
+									}
+									for (int i = int(pages_no_per_block) - displacement_index; i < int(pages_no_per_block); i++) {
+										adjusted_steady_state_distribution[i] = 0;
+									}
 								}
 							}
-						}
 
-						//Check if it is possible to find a PPA for each LPA with current proability assignments 
-						unsigned int total_valid_pages = 0;
-						for (int valid_pages_in_block = pages_no_per_block; valid_pages_in_block >= 0; valid_pages_in_block--) {
-							total_valid_pages += valid_pages_in_block * (unsigned int)(adjusted_steady_state_distribution[valid_pages_in_block] * physical_block_consumption_goal);
-						}
-						unsigned int pages_need_PPA = 0;//The number of LPAs that remain unassigned due to imperfect probability assignments
-						if (total_valid_pages < assigned_lpas[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID].size()) {
-							pages_need_PPA = (unsigned int)(assigned_lpas[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID].size()) - total_valid_pages;
-						}
-						
-						unsigned int remaining_blocks_to_consume = physical_block_consumption_goal;
-						for (int valid_pages_in_block = pages_no_per_block; valid_pages_in_block >= 0; valid_pages_in_block--) {
-							unsigned int block_no_with_x_valid_page = (unsigned int)(adjusted_steady_state_distribution[valid_pages_in_block] * physical_block_consumption_goal);
-							if (block_no_with_x_valid_page > 0 && pages_need_PPA > 0) {
-								block_no_with_x_valid_page += (pages_need_PPA / valid_pages_in_block) + (pages_need_PPA % valid_pages_in_block == 0 ? 0 : 1);
-								pages_need_PPA = 0;
+							//Check if it is possible to find a PPA for each LPA with current proability assignments
+							unsigned int total_valid_pages = 0;
+							for (int valid_pages_in_block = pages_no_per_block; valid_pages_in_block >= 0; valid_pages_in_block--) {
+								total_valid_pages += valid_pages_in_block * (unsigned int)(adjusted_steady_state_distribution[valid_pages_in_block] * physical_block_consumption_goal);
+							}
+							unsigned int pages_need_PPA = 0;//The number of LPAs that remain unassigned due to imperfect probability assignments
+							if (total_valid_pages < assigned_lpas[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID].size()) {
+								pages_need_PPA = (unsigned int)(assigned_lpas[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID].size()) - total_valid_pages;
 							}
 
-							if (block_no_with_x_valid_page <= remaining_blocks_to_consume) {
-								remaining_blocks_to_consume -= block_no_with_x_valid_page;
-							} else {
-								block_no_with_x_valid_page = remaining_blocks_to_consume;
-								remaining_blocks_to_consume = 0;
-							}
+							unsigned int remaining_blocks_to_consume = physical_block_consumption_goal;
+							for (int valid_pages_in_block = pages_no_per_block; valid_pages_in_block >= 0; valid_pages_in_block--) {
+								unsigned int block_no_with_x_valid_page = (unsigned int)(adjusted_steady_state_distribution[valid_pages_in_block] * physical_block_consumption_goal);
+								if (block_no_with_x_valid_page > 0 && pages_need_PPA > 0) {
+									block_no_with_x_valid_page += (pages_need_PPA / valid_pages_in_block) + (pages_need_PPA % valid_pages_in_block == 0 ? 0 : 1);
+									pages_need_PPA = 0;
+								}
 
-							for (unsigned int block_cntr = 0; block_cntr < block_no_with_x_valid_page; block_cntr++) {
-								//Assign physical addresses
-								std::vector<NVM::FlashMemory::Physical_Page_Address> addresses;
-								if (assigned_lpas[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID].size() < valid_pages_in_block) {
-									valid_pages_in_block = int(assigned_lpas[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID].size());
+								if (block_no_with_x_valid_page <= remaining_blocks_to_consume) {
+									remaining_blocks_to_consume -= block_no_with_x_valid_page;
+								} else {
+									block_no_with_x_valid_page = remaining_blocks_to_consume;
+									remaining_blocks_to_consume = 0;
 								}
-								for (int page_cntr = 0; page_cntr < valid_pages_in_block; page_cntr++) {
-									NVM::FlashMemory::Physical_Page_Address addr(plane_address.ChannelID, plane_address.ChipID, plane_address.DieID, plane_address.PlaneID, 0, 0);
-									addresses.push_back(addr);
-								}
-								block_manager->Allocate_Pages_in_block_and_invalidate_remaining_for_preconditioning(stream_id, plane_address, addresses);
 
-								//Update mapping table
-								for (auto const &address : addresses) {
-									LPA_type lpa = assigned_lpas[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID].back();
-									assigned_lpas[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID].pop_back();
-									PPA_type ppa = Convert_address_to_ppa(address);
-									flash_controller->Change_memory_status_preconditioning(&address, &lpa);
-									domains[stream_id]->GlobalMappingTable[lpa].PPA = ppa;
-									domains[stream_id]->GlobalMappingTable[lpa].WrittenStateBitmap = (*lpa_list.find(lpa)).second;
-									domains[stream_id]->GlobalMappingTable[lpa].TimeStamp = 0;
+								for (unsigned int block_cntr = 0; block_cntr < block_no_with_x_valid_page; block_cntr++) {
+									//Assign physical addresses
+									std::vector<NVM::FlashMemory::Physical_Page_Address> addresses;
+									if (assigned_lpas[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID].size() < valid_pages_in_block) {
+										valid_pages_in_block = int(assigned_lpas[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID].size());
+									}
+									for (int page_cntr = 0; page_cntr < valid_pages_in_block; page_cntr++) {
+										NVM::FlashMemory::Physical_Page_Address addr(plane_address.ChannelID, plane_address.ChipID, plane_address.DieID, plane_address.PlaneID, 0, 0);
+										addresses.push_back(addr);
+									}
+									block_manager->Allocate_Pages_in_block_and_invalidate_remaining_for_preconditioning(stream_id, plane_address, addresses);
+
+									//Update mapping table
+									for (auto const &address : addresses) {
+										LPA_type lpa = assigned_lpas[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID].back();
+										assigned_lpas[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID].pop_back();
+										PPA_type ppa = Convert_address_to_ppa(address);
+										flash_controller->Change_memory_status_preconditioning(&address, &lpa);
+										domains[stream_id]->GlobalMappingTable[lpa].PPA = ppa;
+										domains[stream_id]->GlobalMappingTable[lpa].WrittenStateBitmap = (*lpa_list.find(lpa)).second;
+										domains[stream_id]->GlobalMappingTable[lpa].TimeStamp = 0;
+									}
 								}
 							}
-						}
-						if (assigned_lpas[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID].size() > 0) {
-							PRINT_ERROR("It is not possible to assign PPA to all LPAs in Allocate_address_for_preconditioning! It is not safe to continue preconditioning." << assigned_lpas[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID].size())
+							if (assigned_lpas[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID].size() > 0) {
+								PRINT_ERROR("It is not possible to assign PPA to all LPAs in Allocate_address_for_preconditioning! It is not safe to continue preconditioning." << assigned_lpas[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID].size())
+							}
 						}
 					}
 				}
 			}
 		}
-
-		for (unsigned int channel_cntr = 0; channel_cntr < channel_count; channel_cntr++) {
-			for (unsigned int chip_cntr = 0; chip_cntr < chip_no_per_channel; chip_cntr++) {
-				for (unsigned int die_cntr = 0; die_cntr < die_no_per_chip; die_cntr++) {
-					delete[] assigned_lpas[channel_cntr][chip_cntr][die_cntr];
-				}
-				delete[] assigned_lpas[channel_cntr][chip_cntr];
-			}
-			delete[] assigned_lpas[channel_cntr];
-		}
-		delete[] assigned_lpas;
 	}
 
-	void Address_Mapping_Unit_Page_Level::Allocate_new_page_for_gc(NVM_Transaction_Flash_WR* transaction, bool is_translation_page)
+	bool Address_Mapping_Unit_Page_Level::Allocate_new_page_for_gc(NVM_Transaction_Flash_WR* transaction, bool is_translation_page)
 	{
 		if (is_translation_page) {
 			MPPN_type mppn = domains[transaction->Stream_id]->GlobalTranslationDirectory[transaction->LPA].MPPN;
@@ -765,29 +976,29 @@ namespace SSD_Components
 			allocate_page_in_plane_for_translation_write(transaction, (MVPN_type)transaction->LPA, true);
 			transaction->Physical_address_determined = true;
 		} else {
+			// GC may need to fetch/evict CMT entries below. Secure its data
+			// destination first, before making any mapping-table changes.
+			const Data_Temperature temperature = block_manager->Is_temperature_aware_placement_enabled()
+				? ftl->Get_temperature(transaction->Stream_id, transaction->LPA) : Data_Temperature::COLD;
+			if (!block_manager->Reserve_data_write_frontier(transaction->Stream_id, transaction->Address, temperature, true)) {
+				mange_unsuccessful_translation(transaction);
+				return false;
+			}
 			if (!domains[transaction->Stream_id]->Mapping_entry_accessible(ideal_mapping_table, transaction->Stream_id, transaction->LPA)) {
-				if (!domains[transaction->Stream_id]->CMT->Check_free_slot_availability()) {
+				const bool reserved = domains[transaction->Stream_id]->CMT->Is_slot_reserved_for_lpn_and_waiting(transaction->Stream_id, transaction->LPA);
+				if (!reserved && !domains[transaction->Stream_id]->CMT->Check_free_slot_availability()) {
 					LPA_type evicted_lpa;
 					CMTSlotType evictedItem = domains[transaction->Stream_id]->CMT->Evict_one_slot(evicted_lpa);
-					if (evictedItem.Dirty) {
-						/* In order to eliminate possible race conditions for the requests that
-						* will access the evicted lpa in the near future (before the translation
-						* write finishes), MQSim updates GMT (the on flash mapping table) right
-						* after eviction happens.*/
-						domains[transaction->Stream_id]->GlobalMappingTable[evicted_lpa].PPA = evictedItem.PPA;
-						domains[transaction->Stream_id]->GlobalMappingTable[evicted_lpa].WrittenStateBitmap = evictedItem.WrittenStateBitmap;
-						if (domains[transaction->Stream_id]->GlobalMappingTable[evicted_lpa].TimeStamp > CurrentTimeStamp) {
-							throw std::logic_error("Unexpected situation occured in handling GMT!");
-						}
-						domains[transaction->Stream_id]->GlobalMappingTable[evicted_lpa].TimeStamp = CurrentTimeStamp;
-						generate_flash_writeback_request_for_mapping_data(transaction->Stream_id, evicted_lpa);
-					}
+					writeback_evicted_mapping_entry(evicted_lpa, evictedItem);
 				}
-				domains[transaction->Stream_id]->CMT->Reserve_slot_for_lpn(transaction->Stream_id, transaction->LPA);
+				if (!reserved) domains[transaction->Stream_id]->CMT->Reserve_slot_for_lpn(transaction->Stream_id, transaction->LPA);
 				domains[transaction->Stream_id]->CMT->Insert_new_mapping_info(transaction->Stream_id, transaction->LPA, Convert_address_to_ppa(transaction->Address), transaction->write_sectors_bitmap);
 			}
 
-			allocate_page_in_plane_for_user_write(transaction, true);
+			if (!allocate_page_in_plane_for_user_write(transaction, true, temperature)) {
+				mange_unsuccessful_translation(transaction);
+				return false;
+			}
 			transaction->Physical_address_determined = true;
 
 			//the mapping entry should be updated
@@ -808,23 +1019,13 @@ namespace SSD_Components
 				if (!domains[stream_id]->CMT->Check_free_slot_availability()) {
 					LPA_type evicted_lpa;
 					CMTSlotType evictedItem = domains[stream_id]->CMT->Evict_one_slot(evicted_lpa);
-					if (evictedItem.Dirty) {
-						/* In order to eliminate possible race conditions for the requests that
-						* will access the evicted lpa in the near future (before the translation
-						* write finishes), MQSim updates GMT (the on flash mapping table) right
-						* after eviction happens.*/
-						domains[stream_id]->GlobalMappingTable[evicted_lpa].PPA = evictedItem.PPA;
-						domains[stream_id]->GlobalMappingTable[evicted_lpa].WrittenStateBitmap = evictedItem.WrittenStateBitmap;
-						if (domains[stream_id]->GlobalMappingTable[evicted_lpa].TimeStamp > CurrentTimeStamp)
-							throw std::logic_error("Unexpected situation occured in handling GMT!");
-						domains[stream_id]->GlobalMappingTable[evicted_lpa].TimeStamp = CurrentTimeStamp;
-						generate_flash_writeback_request_for_mapping_data(stream_id, evicted_lpa);
-					}
+					writeback_evicted_mapping_entry(evicted_lpa, evictedItem);
 				}
 				domains[stream_id]->CMT->Reserve_slot_for_lpn(stream_id, transaction->LPA);
 				domains[stream_id]->CMT->Insert_new_mapping_info(stream_id, transaction->LPA, transaction->PPA, transaction->write_sectors_bitmap);
 			}
 		}
+		return true;
 	}
 
 	void Address_Mapping_Unit_Page_Level::allocate_plane_for_preconditioning(stream_id_type stream_id, LPA_type lpn, NVM::FlashMemory::Physical_Page_Address& targetAddress)
@@ -1143,10 +1344,15 @@ namespace SSD_Components
 		}
 	}
 
-	void Address_Mapping_Unit_Page_Level::allocate_page_in_plane_for_user_write(NVM_Transaction_Flash_WR* transaction, bool is_for_gc)
+	bool Address_Mapping_Unit_Page_Level::allocate_page_in_plane_for_user_write(NVM_Transaction_Flash_WR* transaction, bool is_for_gc, Data_Temperature temperature)
 	{
 		AddressMappingDomain* domain = domains[transaction->Stream_id];
 		PPA_type old_ppa = domain->Get_ppa(ideal_mapping_table, transaction->Stream_id, transaction->LPA);
+		// Reserve before invalidation, update-read creation, or mapping mutation.
+		// Reservation opens a frontier without consuming a page or invoking GC.
+		if (!block_manager->Reserve_data_write_frontier(transaction->Stream_id, transaction->Address, temperature, is_for_gc)) {
+			return false;
+		}
 
 		if (old_ppa == NO_PPA)  /*this is the first access to the logical page*/
 		{
@@ -1186,13 +1392,15 @@ namespace SSD_Components
 		* function call in the above code blocks. Otherwise, GC may be invoked (due to the call to Allocate_block_....) and
 		* may decide to move a page that is just invalidated.*/
 		if (is_for_gc) {
-			block_manager->Allocate_block_and_page_in_plane_for_gc_write(transaction->Stream_id, transaction->Address);
+			block_manager->Allocate_block_and_page_in_plane_for_gc_write(transaction->Stream_id, transaction->Address, temperature);
 		} else {
-			block_manager->Allocate_block_and_page_in_plane_for_user_write(transaction->Stream_id, transaction->Address);
+			block_manager->Allocate_block_and_page_in_plane_for_user_write(transaction->Stream_id, transaction->Address, temperature);
 		}
 		transaction->PPA = Convert_address_to_ppa(transaction->Address);
 		domain->Update_mapping_info(ideal_mapping_table, transaction->Stream_id, transaction->LPA, transaction->PPA,
 			((NVM_Transaction_Flash_WR*)transaction)->write_sectors_bitmap | domain->Get_page_status(ideal_mapping_table, transaction->Stream_id, transaction->LPA));
+		ftl->Record_data_placement(transaction, is_for_gc);
+		return true;
 	}
 
 	void Address_Mapping_Unit_Page_Level::allocate_plane_for_translation_write(NVM_Transaction_Flash* transaction)
@@ -1216,7 +1424,7 @@ namespace SSD_Components
 			block_manager->Invalidate_page_in_block(transaction->Stream_id, prevAddr);
 		}
 
-		block_manager->Allocate_block_and_page_in_plane_for_translation_write(transaction->Stream_id, transaction->Address, false);
+		block_manager->Allocate_block_and_page_in_plane_for_translation_write(transaction->Stream_id, transaction->Address, is_for_gc);
 		transaction->PPA = Convert_address_to_ppa(transaction->Address);
 		domain->GlobalTranslationDirectory[mvpn].MPPN = (MPPN_type)transaction->PPA;
 		domain->GlobalTranslationDirectory[mvpn].TimeStamp = CurrentTimeStamp;
@@ -1378,9 +1586,23 @@ namespace SSD_Components
 				PRINT_ERROR("Unknown plane allocation scheme type!")
 		}
 
-		block_manager->Allocate_block_and_page_in_plane_for_user_write(stream_id, read_address);
+		if (block_manager->Is_temperature_aware_placement_enabled()) {
+			// Synthesized first-read data is cold, even if host write history
+			// exists for an LPA whose data has not yet reached flash.
+			if (!block_manager->Reserve_data_write_frontier(stream_id, read_address, Data_Temperature::COLD, false)) {
+				return NO_PPA;
+			}
+			block_manager->Allocate_block_and_page_in_plane_for_user_write(stream_id, read_address, Data_Temperature::COLD);
+		} else {
+			block_manager->Allocate_block_and_page_in_plane_for_user_write(stream_id, read_address);
+		}
 		PPA_type ppa = Convert_address_to_ppa(read_address);
 		domain->Update_mapping_info(ideal_mapping_table, stream_id, lpa, ppa, read_sectors_bitmap);
+		// This is initialized simulated content, not a submitted program.
+		// Make its LPA visible to later GC and balance allocation bookkeeping.
+		flash_controller->Change_flash_page_status_for_preconditioning(read_address, lpa);
+		block_manager->Program_transaction_serviced(read_address);
+		ftl->Record_synthesized_read_initialization(stream_id);
 
 		return ppa;
 	}
@@ -1465,18 +1687,7 @@ namespace SSD_Components
 			if (!domain->CMT->Check_free_slot_availability()) {
 				LPA_type evicted_lpa;
 				CMTSlotType evictedItem = domain->CMT->Evict_one_slot(evicted_lpa);
-				if (evictedItem.Dirty) {
-					/* In order to eliminate possible race conditions for the requests that
-					* will access the evicted lpa in the near future (before the translation
-					* write finishes), MQSim updates GMT (the on flash mapping table) right
-					* after eviction happens.*/
-					domain->GlobalMappingTable[evicted_lpa].PPA = evictedItem.PPA;
-					domain->GlobalMappingTable[evicted_lpa].WrittenStateBitmap = evictedItem.WrittenStateBitmap;
-					if (domain->GlobalMappingTable[evicted_lpa].TimeStamp > CurrentTimeStamp)
-						throw std::logic_error("Unexpected situation occurred in handling GMT!");
-					domain->GlobalMappingTable[evicted_lpa].TimeStamp = CurrentTimeStamp;
-					generate_flash_writeback_request_for_mapping_data(stream_id, evicted_lpa);
-				}
+				writeback_evicted_mapping_entry(evicted_lpa, evictedItem);
 			}
 			domain->CMT->Reserve_slot_for_lpn(stream_id, lpa);
 			domain->CMT->Insert_new_mapping_info(stream_id, lpa, NO_PPA, UNWRITTEN_LOGICAL_PAGE);
@@ -1498,18 +1709,7 @@ namespace SSD_Components
 				if (!domain->CMT->Check_free_slot_availability()) {
 					LPA_type evicted_lpa;
 					CMTSlotType evictedItem = domain->CMT->Evict_one_slot(evicted_lpa);
-					if (evictedItem.Dirty) {
-						/* In order to eliminate possible race conditions for the requests that
-						* will access the evicted lpa in the near future (before the translation
-						* write finishes), MQSim updates GMT (the on flash mapping table) right
-						* after eviction happens.*/
-						domain->GlobalMappingTable[evicted_lpa].PPA = evictedItem.PPA;
-						domain->GlobalMappingTable[evicted_lpa].WrittenStateBitmap = evictedItem.WrittenStateBitmap;
-						if (domain->GlobalMappingTable[evicted_lpa].TimeStamp > CurrentTimeStamp)
-							throw std::logic_error("Unexpected situation occured in handling GMT!");
-						domain->GlobalMappingTable[evicted_lpa].TimeStamp = CurrentTimeStamp;
-						generate_flash_writeback_request_for_mapping_data(stream_id, evicted_lpa);
-					}
+					writeback_evicted_mapping_entry(evicted_lpa, evictedItem);
 				}
 				domain->CMT->Reserve_slot_for_lpn(stream_id, lpa);
 				domain->ArrivingMappingEntries.insert(std::pair<MVPN_type, LPA_type>(mvpn, lpa));
@@ -1524,18 +1724,7 @@ namespace SSD_Components
 			if (!domain->CMT->Check_free_slot_availability()) {
 				LPA_type evicted_lpa;
 				CMTSlotType evictedItem = domain->CMT->Evict_one_slot(evicted_lpa);
-				if (evictedItem.Dirty) {
-					/* In order to eliminate possible race conditions for the requests that
-					* will access the evicted lpa in the near future (before the translation
-					* write finishes), MQSim updates GMT (the on flash mapping table) right
-					* after eviction happens.*/
-					domain->GlobalMappingTable[evicted_lpa].PPA = evictedItem.PPA;
-					domain->GlobalMappingTable[evicted_lpa].WrittenStateBitmap = evictedItem.WrittenStateBitmap;
-					if (domain->GlobalMappingTable[evicted_lpa].TimeStamp > CurrentTimeStamp)
-						throw std::logic_error("Unexpected situation occured in handling GMT!");
-					domain->GlobalMappingTable[lpa].TimeStamp = CurrentTimeStamp;
-					generate_flash_writeback_request_for_mapping_data(stream_id, evicted_lpa);
-				}
+				writeback_evicted_mapping_entry(evicted_lpa, evictedItem);
 			}
 			domain->CMT->Reserve_slot_for_lpn(stream_id, lpa);
 			/*Hack: since we do not actually save the values of translation requests, we copy the mapping
@@ -1550,24 +1739,25 @@ namespace SSD_Components
 		if (!domain->CMT->Check_free_slot_availability()) {
 			LPA_type evicted_lpa;
 			CMTSlotType evictedItem = domain->CMT->Evict_one_slot(evicted_lpa);
-			if (evictedItem.Dirty) {
-				/* In order to eliminate possible race conditions for the requests that
-				* will access the evicted lpa in the near future (before the translation
-				* write finishes), MQSim updates GMT (the on flash mapping table) right
-				* after eviction happens.*/
-				domain->GlobalMappingTable[evicted_lpa].PPA = evictedItem.PPA;
-				domain->GlobalMappingTable[evicted_lpa].WrittenStateBitmap = evictedItem.WrittenStateBitmap;
-				if (domain->GlobalMappingTable[evicted_lpa].TimeStamp > CurrentTimeStamp) {
-					throw std::logic_error("Unexpected situation occured in handling GMT!");
-				}
-				domain->GlobalMappingTable[evicted_lpa].TimeStamp = CurrentTimeStamp;
-				generate_flash_writeback_request_for_mapping_data(stream_id, evicted_lpa);
-			}
+			writeback_evicted_mapping_entry(evicted_lpa, evictedItem);
 		}
 		domain->CMT->Reserve_slot_for_lpn(stream_id, lpa);
 		generate_flash_read_request_for_mapping_data(stream_id, lpa);//consult GTD and create read transaction
 		
 		return false;
+	}
+
+	void Address_Mapping_Unit_Page_Level::writeback_evicted_mapping_entry(LPA_type lpa, const CMTSlotType& entry)
+	{
+		if (!entry.Dirty) return;
+		// A shared CMT victim may belong to another stream. Persist its mapping
+		// in that owner's domain before issuing the translation writeback.
+		auto& mapping = domains[entry.Stream_id]->GlobalMappingTable[lpa];
+		if (mapping.TimeStamp > CurrentTimeStamp) throw std::logic_error("Unexpected future GMT timestamp");
+		mapping.PPA = entry.PPA;
+		mapping.WrittenStateBitmap = entry.WrittenStateBitmap;
+		mapping.TimeStamp = CurrentTimeStamp;
+		generate_flash_writeback_request_for_mapping_data(entry.Stream_id, lpa);
 	}
 
 	void Address_Mapping_Unit_Page_Level::generate_flash_writeback_request_for_mapping_data(const stream_id_type stream_id, const LPA_type lpn)
@@ -1589,6 +1779,8 @@ namespace SSD_Components
 					if (domains[stream_id]->CMT->Is_dirty(stream_id, lpn_itr)) {
 						domains[stream_id]->CMT->Make_clean(stream_id, lpn_itr);
 						domains[stream_id]->GlobalMappingTable[lpn_itr].PPA = domains[stream_id]->CMT->Retrieve_ppa(stream_id, lpn_itr);
+						domains[stream_id]->GlobalMappingTable[lpn_itr].WrittenStateBitmap = domains[stream_id]->CMT->Get_bitmap_vector_of_written_sectors(stream_id, lpn_itr);
+						domains[stream_id]->GlobalMappingTable[lpn_itr].TimeStamp = CurrentTimeStamp;
 					} else {
 						page_status_type bitlocation = (((page_status_type)0x1) << (((lpn_itr - startLPN) * GTD_entry_size) / SECTOR_SIZE_IN_BYTE));
 						if ((readSectorsBitmap & bitlocation) == 0) {
@@ -1613,6 +1805,7 @@ namespace SSD_Components
 
 			NVM_Transaction_Flash_WR* writeTR = new NVM_Transaction_Flash_WR(Transaction_Source_Type::MAPPING, stream_id, SECTOR_SIZE_IN_BYTE * sector_no_per_page,
 				mvpn, mppn, NULL, mvpn, readTR, (((page_status_type)0x1) << sector_no_per_page) - 1, CurrentTimeStamp);
+			if (readTR != NULL) readTR->RelatedWrite = writeTR;
 			allocate_plane_for_translation_write(writeTR);
 			allocate_page_in_plane_for_translation_write(writeTR, mvpn, false);
 			domains[stream_id]->DepartingMappingEntries.insert(get_MVPN(lpn, stream_id));
@@ -1691,10 +1884,27 @@ namespace SSD_Components
 
 					//This mapping entry may arrived due to an update read request that is required for merging new and old mapping entries.
 					//If that is the case, we should not insert it into CMT
-					if (_my_instance->domains[transaction->Stream_id]->CMT->Is_slot_reserved_for_lpn_and_waiting(transaction->Stream_id, lpa)) {
-						_my_instance->domains[transaction->Stream_id]->CMT->Insert_new_mapping_info(transaction->Stream_id, lpa,
-							_my_instance->domains[transaction->Stream_id]->GlobalMappingTable[lpa].PPA,
-							_my_instance->domains[transaction->Stream_id]->GlobalMappingTable[lpa].WrittenStateBitmap);
+					const auto domain = _my_instance->domains[transaction->Stream_id];
+					const bool has_waiters = domain->Waiting_unmapped_read_transactions.count(lpa) != 0
+						|| domain->Waiting_unmapped_program_transactions.count(lpa) != 0;
+					// A tiny CMT can evict a reservation while its mapping read is
+					// outstanding. Its waiting transactions still own that response.
+					if (has_waiters && !domain->CMT->Exists(transaction->Stream_id, lpa)
+						&& !domain->CMT->Is_slot_reserved_for_lpn_and_waiting(transaction->Stream_id, lpa)) {
+						if (!domain->CMT->Check_free_slot_availability()) {
+							LPA_type evicted_lpa;
+							const auto entry = domain->CMT->Evict_one_slot(evicted_lpa);
+							_my_instance->writeback_evicted_mapping_entry(evicted_lpa, entry);
+						}
+						domain->CMT->Reserve_slot_for_lpn(transaction->Stream_id, lpa);
+					}
+					if (domain->CMT->Is_slot_reserved_for_lpn_and_waiting(transaction->Stream_id, lpa)
+						|| (has_waiters && domain->CMT->Exists(transaction->Stream_id, lpa))) {
+						// GC may have filled this reservation with its newer mapping.
+						// Wake the response's waiters without replacing that mapping.
+						if (domain->CMT->Is_slot_reserved_for_lpn_and_waiting(transaction->Stream_id, lpa))
+							domain->CMT->Insert_new_mapping_info(transaction->Stream_id, lpa,
+								domain->GlobalMappingTable[lpa].PPA, domain->GlobalMappingTable[lpa].WrittenStateBitmap);
 						auto it2 = _my_instance->domains[transaction->Stream_id]->Waiting_unmapped_read_transactions.find(lpa);
 						while (it2 != _my_instance->domains[transaction->Stream_id]->Waiting_unmapped_read_transactions.end() &&
 							(*it2).first == lpa) {
@@ -1802,23 +2012,17 @@ namespace SSD_Components
 		}
 		domains[stream_id]->Locked_LPAs.erase(itr);
 
-		//If there are read requests waiting behind the barrier, then MQSim assumes they can be serviced with the actual page data that is accessed during GC execution
-		auto read_tr = domains[stream_id]->Read_transactions_behind_LPA_barrier.find(lpa);
-		while (read_tr != domains[stream_id]->Read_transactions_behind_LPA_barrier.end()) {
-			handle_transaction_serviced_signal_from_PHY((*read_tr).second);
-			delete (*read_tr).second;
-			domains[stream_id]->Read_transactions_behind_LPA_barrier.erase(read_tr);
-			read_tr = domains[stream_id]->Read_transactions_behind_LPA_barrier.find(lpa);
-		}
-
-		//If there are write requests waiting behind the barrier, then MQSim assumes they can be serviced with the actual page data that is accessed during GC execution. This may not be 100% true for all write requests, but, to avoid more complexity in the simulation, we accept this assumption.
-		auto write_tr = domains[stream_id]->Write_transactions_behind_LPA_barrier.find(lpa);
-		while (write_tr != domains[stream_id]->Write_transactions_behind_LPA_barrier.end()) {
-			handle_transaction_serviced_signal_from_PHY((*write_tr).second);
-			delete (*write_tr).second;
-			domains[stream_id]->Write_transactions_behind_LPA_barrier.erase(write_tr);
-			write_tr = domains[stream_id]->Write_transactions_behind_LPA_barrier.find(lpa);
-		}
+		// Retry through normal translation after the new GC mapping is visible.
+		// The requests still belong to the cache/user and must not be deleted
+		// or treated as serviced by the mapping module's metadata-only callback.
+		std::list<NVM_Transaction*> waiting;
+		auto reads = domains[stream_id]->Read_transactions_behind_LPA_barrier.equal_range(lpa);
+		for (auto entry = reads.first; entry != reads.second; ++entry) waiting.push_back(entry->second);
+		domains[stream_id]->Read_transactions_behind_LPA_barrier.erase(reads.first, reads.second);
+		auto writes = domains[stream_id]->Write_transactions_behind_LPA_barrier.equal_range(lpa);
+		for (auto entry = writes.first; entry != writes.second; ++entry) waiting.push_back(entry->second);
+		domains[stream_id]->Write_transactions_behind_LPA_barrier.erase(writes.first, writes.second);
+		if (!waiting.empty()) Translate_lpa_to_ppa_and_dispatch(waiting);
 	}
 
 	inline void Address_Mapping_Unit_Page_Level::Remove_barrier_for_accessing_mvpn(stream_id_type stream_id, MVPN_type mvpn)
@@ -1860,6 +2064,9 @@ namespace SSD_Components
 			for (LPA_type lpn_itr = start_lpn; lpn_itr <= end_lpn; lpn_itr++) {
 				if (domains[stream_id]->CMT->Exists(stream_id, lpn_itr)) {
 					if (domains[stream_id]->CMT->Is_dirty(stream_id, lpn_itr)) {
+						domains[stream_id]->GlobalMappingTable[lpn_itr].PPA = domains[stream_id]->CMT->Retrieve_ppa(stream_id, lpn_itr);
+						domains[stream_id]->GlobalMappingTable[lpn_itr].WrittenStateBitmap = domains[stream_id]->CMT->Get_bitmap_vector_of_written_sectors(stream_id, lpn_itr);
+						domains[stream_id]->GlobalMappingTable[lpn_itr].TimeStamp = CurrentTimeStamp;
 						domains[stream_id]->CMT->Make_clean(stream_id, lpn_itr);
 					} else {
 						page_status_type bitlocation = (((page_status_type)0x1) << (((lpn_itr - start_lpn) * GTD_entry_size) / SECTOR_SIZE_IN_BYTE));
@@ -1908,26 +2115,66 @@ namespace SSD_Components
 
 	void Address_Mapping_Unit_Page_Level::mange_unsuccessful_translation(NVM_Transaction_Flash* transaction)
 	{
-		//Currently, the only unsuccessfull translation would be for program translations that are accessing a plane that is running out of free pages
-		Write_transactions_for_overfull_planes[transaction->Address.ChannelID][transaction->Address.ChipID][transaction->Address.DieID][transaction->Address.PlaneID].insert((NVM_Transaction_Flash_WR*)transaction);
+		transaction->Physical_address_determined = false;
+		Transactions_for_overfull_planes[transaction->Address.ChannelID][transaction->Address.ChipID][transaction->Address.DieID][transaction->Address.PlaneID].insert(transaction);
+		// Enqueue first: synchronous GC checks must see the retained request.
+		ftl->GC_and_WL_Unit->Check_gc_required(block_manager->Get_pool_size(transaction->Address), transaction->Address);
+	}
+
+	std::uint64_t Address_Mapping_Unit_Page_Level::Get_pending_capacity_transaction_count(int stream) const
+	{
+		if (stream < -1 || (stream >= 0 && static_cast<unsigned int>(stream) >= no_of_input_streams))
+			throw std::out_of_range("Invalid capacity-wait stream ID");
+		std::uint64_t count = 0;
+		for (unsigned int channel = 0; channel < channel_count; ++channel)
+			for (unsigned int chip = 0; chip < chip_no_per_channel; ++chip)
+				for (unsigned int die = 0; die < die_no_per_chip; ++die)
+					for (unsigned int plane = 0; plane < plane_no_per_die; ++plane)
+						for (const auto transaction : Transactions_for_overfull_planes[channel][chip][die][plane])
+							if (stream < 0 || transaction->Stream_id == stream) ++count;
+		return count;
+	}
+
+	std::uint64_t Address_Mapping_Unit_Page_Level::Get_pending_capacity_transaction_count(
+		const NVM::FlashMemory::Physical_Page_Address& plane) const
+	{
+		return Transactions_for_overfull_planes[plane.ChannelID][plane.ChipID][plane.DieID][plane.PlaneID].size();
 	}
 
 	void Address_Mapping_Unit_Page_Level::Start_servicing_writes_for_overfull_plane(const NVM::FlashMemory::Physical_Page_Address plane_address)
 	{
-		std::set<NVM_Transaction_Flash_WR*>& waiting_write_list = Write_transactions_for_overfull_planes[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID];
-
+		auto& waiting = Transactions_for_overfull_planes[plane_address.ChannelID][plane_address.ChipID][plane_address.DieID][plane_address.PlaneID];
+		// Process a snapshot once. A failed retry may reinsert itself; mapping
+		// misses/barriers transfer ownership of waiting to their existing lists.
+		std::set<NVM_Transaction_Flash*> pending;
+		pending.swap(waiting);
 		ftl->TSU->Prepare_for_transaction_submit();
-		auto program = waiting_write_list.begin();
-		while (program != waiting_write_list.end()) {
-			if (translate_lpa_to_ppa((*program)->Stream_id, *program)) {
-				ftl->TSU->Submit_transaction(*program);
-				if ((*program)->RelatedRead != NULL) {
-					ftl->TSU->Submit_transaction((*program)->RelatedRead);
+		// Relocations have first use of the space released by an erase.
+		for (unsigned int pass = 0; pass < 2; pass++) {
+			for (auto transaction : pending) {
+				const bool relocation = transaction->Source == Transaction_Source_Type::GC_WL;
+				if (relocation != (pass == 0)) continue;
+				bool translated = false;
+				if (relocation) {
+					auto write = static_cast<NVM_Transaction_Flash_WR*>(transaction);
+					if (write->RelatedErase == NULL) throw std::logic_error("Deferred relocation has no erase dependency");
+					const auto& source = write->RelatedErase->Address;
+					const bool mapping_page = block_manager->Get_plane_bookkeeping_entry(source)->Blocks[source.BlockID].Holds_mapping_data;
+					translated = Allocate_new_page_for_gc(write, mapping_page);
+				} else if (is_lpa_locked_for_gc(transaction->Stream_id, transaction->LPA)) {
+					manage_user_transaction_facing_barrier(transaction);
+				} else {
+					// A capacity wait can outlive its CMT entry. query_cmt either
+					// translates with current history or waits for mapping data.
+					translated = query_cmt(transaction);
 				}
-				waiting_write_list.erase(program++);
-			}
-			else {
-				break;
+				if (translated) {
+					ftl->TSU->Submit_transaction(transaction);
+					if (transaction->Type == Transaction_Type::WRITE) {
+						auto write = static_cast<NVM_Transaction_Flash_WR*>(transaction);
+						if (write->RelatedRead != NULL) ftl->TSU->Submit_transaction(write->RelatedRead);
+					}
+				}
 			}
 		}
 		ftl->TSU->Schedule();

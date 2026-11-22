@@ -24,6 +24,17 @@ namespace SSD_Components
 			: NVM_PHY_Base(id),
 			channel_count(ChannelCount), chip_no_per_channel(chip_no_per_channel), die_no_per_chip(DieNoPerChip), plane_no_per_die(PlaneNoPerDie){}
 		~NVM_PHY_ONFI() {};
+		bool Is_idle()
+		{
+			for (unsigned int channel = 0; channel < channel_count; ++channel) {
+				if (Get_channel_status(channel) != BusChannelStatus::IDLE) return false;
+				for (unsigned int chip = 0; chip < chip_no_per_channel; ++chip) {
+					auto flash = Get_chip(channel, chip);
+					if (GetChipStatus(flash) != ChipStatus::IDLE || HasSuspendedCommand(flash)) return false;
+				}
+			}
+			return true;
+		}
 
 		virtual BusChannelStatus Get_channel_status(flash_channel_ID_type) = 0;
 		virtual NVM::FlashMemory::Flash_Chip* Get_chip(flash_channel_ID_type channel_id, flash_chip_ID_type chip_id) = 0;

@@ -12,6 +12,7 @@
 
 namespace SSD_Components
 {
+	class FTL;
 	enum class NVDDR2_SimEventType
 	{
 		READ_DATA_TRANSFERRED, READ_CMD_ADDR_TRANSFERRED,
@@ -90,6 +91,11 @@ namespace SSD_Components
 	public:
 		NVM_PHY_ONFI_NVDDR2(const sim_object_id_type& id, ONFI_Channel_NVDDR2** channels,
 			unsigned int ChannelCount, unsigned int chip_no_per_channel, unsigned int DieNoPerChip, unsigned int PlaneNoPerDie);
+		void Set_accounting_firmware(FTL* firmware, std::uint64_t full_page_capacity_bytes)
+		{
+			accounting_firmware = firmware;
+			accounting_page_capacity_bytes = full_page_capacity_bytes;
+		}
 		void Setup_triggers();
 		void Validate_simulation_config();
 		void Start_simulation();
@@ -101,6 +107,7 @@ namespace SSD_Components
 		NVM::FlashMemory::Flash_Chip* Get_chip(flash_channel_ID_type channel_id, flash_chip_ID_type chip_id);
 		LPA_type Get_metadata(flash_channel_ID_type channe_id, flash_chip_ID_type chip_id, flash_die_ID_type die_id, flash_plane_ID_type plane_id, flash_block_ID_type block_id, flash_page_ID_type page_id);//A simplification to decrease the complexity of GC execution! The GC unit may need to know the metadata of a page to decide if a page is valid or invalid. 
 		bool HasSuspendedCommand(NVM::FlashMemory::Flash_Chip* chip);
+		bool Can_issue_on_die(flash_channel_ID_type channel, flash_chip_ID_type chip, flash_die_ID_type die, bool suspension_required) const;
 		ChipStatus GetChipStatus(NVM::FlashMemory::Flash_Chip* chip);
 		sim_time_type Expected_finish_time(NVM::FlashMemory::Flash_Chip* chip);
 		sim_time_type Expected_finish_time(NVM_Transaction_Flash* transaction);
@@ -109,6 +116,8 @@ namespace SSD_Components
 		bool Is_chip_busy(NVM_Transaction_Flash* transaction);
 		void Change_memory_status_preconditioning(const NVM::NVM_Memory_Address* address, const void* status_info);
 	private:
+		FTL* accounting_firmware = nullptr; // Non-owning; device owns firmware.
+		std::uint64_t accounting_page_capacity_bytes = 0;
 		void transfer_read_data_from_chip(ChipBookKeepingEntry* chipBKE, DieBookKeepingEntry* dieBKE, NVM_Transaction_Flash* tr);
 		void perform_interleaved_cmd_data_transfer(NVM::FlashMemory::Flash_Chip* chip, DieBookKeepingEntry* bookKeepingEntry);
 		void send_resume_command_to_chip(NVM::FlashMemory::Flash_Chip* chip, ChipBookKeepingEntry* chipBKE);

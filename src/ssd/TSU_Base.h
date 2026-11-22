@@ -63,6 +63,7 @@ public:
 		* be mixes of reads, writes, and erases.
 		*/
 	virtual void Schedule() = 0;
+		virtual std::uint64_t Get_pending_transaction_count() const = 0;
 	virtual void Report_results_in_XML(std::string name_prefix, Utils::XmlWriter &xmlwriter);
 
 protected:
@@ -86,6 +87,7 @@ protected:
 	virtual bool service_write_transaction(NVM::FlashMemory::Flash_Chip *chip) = 0;
 	virtual bool service_erase_transaction(NVM::FlashMemory::Flash_Chip *chip) = 0;
 	bool issue_command_to_chip(Flash_Transaction_Queue *sourceQueue1, Flash_Transaction_Queue *sourceQueue2, Transaction_Type transactionType, bool suspensionRequired);
+	bool service_mapping_write_transaction(NVM::FlashMemory::Flash_Chip* chip, Flash_Transaction_Queue& queue);
 	static void handle_transaction_serviced_signal_from_PHY(NVM_Transaction_Flash *transaction);
 	static void handle_channel_idle_signal(flash_channel_ID_type);
 	static void handle_chip_idle_signal(NVM::FlashMemory::Flash_Chip *chip);
@@ -100,20 +102,7 @@ protected:
 	}
 
 private:
-	bool transaction_is_ready(NVM_Transaction_Flash* transaction)
-	{
-		switch (transaction->Type)
-		{
-		case Transaction_Type::READ:
-			return true;
-		case Transaction_Type::WRITE:
-			return static_cast<NVM_Transaction_Flash_WR*>(transaction)->RelatedRead == NULL;
-		case Transaction_Type::ERASE:
-			return static_cast<NVM_Transaction_Flash_ER*>(transaction)->Page_movement_activities.size() == 0;
-		default:
-			return true;
-		}
-	}
+	bool transaction_is_ready(NVM_Transaction_Flash* transaction);
 };
 } // namespace SSD_Components
 

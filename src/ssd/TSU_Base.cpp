@@ -7,6 +7,21 @@ namespace SSD_Components
 {
 	TSU_Base* TSU_Base::_my_instance = NULL;
 
+	bool TSU_Base::transaction_is_ready(NVM_Transaction_Flash* transaction)
+	{
+		switch (transaction->Type) {
+		case Transaction_Type::READ:
+			// Do not expose a destination whose NAND program has not completed.
+			return !ftl->BlockManager->Is_page_program_pending(transaction->Address);
+		case Transaction_Type::WRITE:
+			return static_cast<NVM_Transaction_Flash_WR*>(transaction)->RelatedRead == NULL;
+		case Transaction_Type::ERASE:
+			return static_cast<NVM_Transaction_Flash_ER*>(transaction)->Page_movement_activities.empty();
+		default:
+			return true;
+		}
+	}
+
 	TSU_Base::TSU_Base(const sim_object_id_type& id, FTL* ftl, NVM_PHY_ONFI_NVDDR2* NVMController, Flash_Scheduling_Type Type,
 		unsigned int ChannelCount, unsigned int chip_no_per_channel, unsigned int DieNoPerChip, unsigned int PlaneNoPerDie,
 		bool EraseSuspensionEnabled, bool ProgramSuspensionEnabled,
@@ -69,25 +84,51 @@ namespace SSD_Components
 	{
 	}
 
+	bool TSU_Base::service_mapping_write_transaction(NVM::FlashMemory::Flash_Chip* chip, Flash_Transaction_Queue& queue)
+	{
+		// Mapping writes retain their merge-read dependency. Busy chips finish
+		// their current command; normal read and GC/user policies remain intact.
+		return !queue.empty() && _NVMController->GetChipStatus(chip) == ChipStatus::IDLE
+			&& issue_command_to_chip(&queue, NULL, Transaction_Type::WRITE, false);
+	}
+
 	bool TSU_Base::issue_command_to_chip(Flash_Transaction_Queue *sourceQueue1, Flash_Transaction_Queue *sourceQueue2, Transaction_Type transactionType, bool suspensionRequired)
 	{
 		flash_die_ID_type dieID = sourceQueue1->front()->Address.DieID;
 		flash_page_ID_type pageID = sourceQueue1->front()->Address.PageID;
 		unsigned int planeVector = 0;
 		static int issueCntr = 0;
+		// A command cannot mix normal programs with copyback. Multiplane
+		// copyback additionally requires matching source page offsets; matching
+		// destination offsets alone is insufficient after temperature placement.
+		const auto compatible_write = [this, transactionType](NVM_Transaction_Flash* transaction) {
+			if (transactionType != Transaction_Type::WRITE || transaction_dispatch_slots.empty()) return true;
+			const auto first = static_cast<const NVM_Transaction_Flash_WR*>(transaction_dispatch_slots.front());
+			const auto next = static_cast<const NVM_Transaction_Flash_WR*>(transaction);
+			if (first->ExecutionMode != next->ExecutionMode || first->Address.PageID != next->Address.PageID) return false;
+			return first->ExecutionMode != WriteExecutionModeType::COPYBACK
+				|| (first->Has_copyback_source && next->Has_copyback_source
+					&& first->Copyback_source_address.PageID == next->Copyback_source_address.PageID);
+		};
 		
 		for (unsigned int i = 0; i < die_no_per_chip; i++)
 		{
+			if (!_NVMController->Can_issue_on_die(sourceQueue1->front()->Address.ChannelID,
+				sourceQueue1->front()->Address.ChipID, dieID, suspensionRequired)) {
+				dieID = (dieID + 1) % die_no_per_chip;
+				continue;
+			}
 			transaction_dispatch_slots.clear();
 			planeVector = 0;
 
 			for (Flash_Transaction_Queue::iterator it = sourceQueue1->begin(); it != sourceQueue1->end();)
 			{
-				if (transaction_is_ready(*it) && (*it)->Address.DieID == dieID && !(planeVector & 1 << (*it)->Address.PlaneID))
+				if (transaction_is_ready(*it) && compatible_write(*it) && (*it)->Address.DieID == dieID && !(planeVector & 1 << (*it)->Address.PlaneID))
 				{
 					//Check for identical pages when running multiplane command
 					if (planeVector == 0 || (*it)->Address.PageID == pageID)
 					{
+						if (planeVector == 0) pageID = (*it)->Address.PageID;
 						(*it)->SuspendRequired = suspensionRequired;
 						planeVector |= 1 << (*it)->Address.PlaneID;
 						transaction_dispatch_slots.push_back(*it);
@@ -103,11 +144,12 @@ namespace SSD_Components
 			{
 				for (Flash_Transaction_Queue::iterator it = sourceQueue2->begin(); it != sourceQueue2->end();)
 				{
-					if (transaction_is_ready(*it) && (*it)->Address.DieID == dieID && !(planeVector & 1 << (*it)->Address.PlaneID))
+					if (transaction_is_ready(*it) && compatible_write(*it) && (*it)->Address.DieID == dieID && !(planeVector & 1 << (*it)->Address.PlaneID))
 					{
 						//Check for identical pages when running multiplane command
 						if (planeVector == 0 || (*it)->Address.PageID == pageID)
 						{
+							if (planeVector == 0) pageID = (*it)->Address.PageID;
 							(*it)->SuspendRequired = suspensionRequired;
 							planeVector |= 1 << (*it)->Address.PlaneID;
 							transaction_dispatch_slots.push_back(*it);
@@ -127,12 +169,7 @@ namespace SSD_Components
 				dieID = (dieID + 1) % die_no_per_chip;
 				return true;
 			}
-			else
-			{
-				transaction_dispatch_slots.clear();
-				dieID = (dieID + 1) % die_no_per_chip;
-				return false;
-			}			
+			dieID = (dieID + 1) % die_no_per_chip;
 		}
 
 		return false;

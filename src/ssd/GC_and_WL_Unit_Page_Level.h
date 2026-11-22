@@ -5,6 +5,8 @@
 #include "NVM_PHY_ONFI.h"
 #include "../utils/RandomGenerator.h"
 #include <queue>
+#include <map>
+#include <tuple>
 
 
 namespace SSD_Components
@@ -26,8 +28,15 @@ namespace SSD_Components
 		bool GC_is_in_urgent_mode(const NVM::FlashMemory::Flash_Chip*);
 
 		void Check_gc_required(const unsigned int free_block_pool_size, const NVM::FlashMemory::Physical_Page_Address& plane_address);
+		void Execute_simulator_event(MQSimEngine::Sim_Event* event) override;
+		std::uint64_t Get_pending_check_count() const override { return pending_gc_checks.size(); }
 	private:
-		NVM_PHY_ONFI * flash_controller;
+		// Coalesce enabled checks per plane until the current simulator callback
+		// finishes its CMT/mapping updates. No modeled time is added.
+		typedef std::tuple<flash_channel_ID_type, flash_chip_ID_type, flash_die_ID_type, flash_plane_ID_type> Plane_key;
+		std::map<Plane_key, NVM::FlashMemory::Physical_Page_Address> pending_gc_checks;
+		bool gc_check_event_pending = false;
+		void Check_gc_required_now(unsigned int free_block_pool_size, const NVM::FlashMemory::Physical_Page_Address& plane_address);
 	};
 }
 #endif // !GC_AND_WL_UNIT_PAGE_LEVEL_H

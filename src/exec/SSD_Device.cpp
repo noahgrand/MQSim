@@ -1,6 +1,11 @@
 #include <vector>
 #include <stdexcept>
 #include <ctime>
+#include <limits>
+#include <cmath>
+#include <map>
+#include <set>
+#include <tuple>
 #include "SSD_Device.h"
 #include "../ssd/ONFI_Channel_Base.h"
 #include "../ssd/Flash_Block_Manager.h"
@@ -21,6 +26,67 @@ SSD_Device *SSD_Device::my_instance; //Used in static functions
 
 SSD_Device::SSD_Device(Device_Parameter_Set *parameters, std::vector<IO_Flow_Parameter_Set *> *io_flows) : MQSimEngine::Sim_Object("SSDDevice")
 {
+	parameters->Validate_temperature_placement_configuration();
+	const unsigned int max_ongoing_gc_requests_per_plane = 10;
+	unsigned int temperature_gc_trigger_blocks = 0;
+	std::uint64_t temperature_mapping_entries_per_page = 0;
+	if (parameters->Temperature_Aware_Placement_Enabled) {
+		// Validate before allocating chips, block arrays, or simulator objects.
+		if (io_flows == NULL || io_flows->empty() || io_flows->size() > MAX_SUPPORT_STREAMS) {
+			throw std::invalid_argument("Temperature placement requires 1..MAX_SUPPORT_STREAMS I/O flows");
+		}
+		const unsigned int streams = parameters->HostInterface_Type == HostInterface_Types::SATA
+			? 1 : static_cast<unsigned int>(io_flows->size());
+		const unsigned int blocks = parameters->Flash_Parameters.Block_No_Per_Plane;
+		const unsigned int pages = parameters->Flash_Parameters.Page_No_Per_Block;
+		if (!std::isfinite(parameters->GC_Exec_Threshold) || parameters->GC_Exec_Threshold < 0
+			|| parameters->GC_Exec_Threshold > 1) throw std::invalid_argument("Invalid GC threshold for temperature placement");
+		unsigned int trigger = static_cast<unsigned int>(parameters->GC_Exec_Threshold * blocks);
+		if (trigger < max_ongoing_gc_requests_per_plane) trigger = max_ongoing_gc_requests_per_plane;
+		temperature_gc_trigger_blocks = trigger;
+		SSD_Components::Flash_Block_Manager_Base::Validate_temperature_geometry(streams, blocks, pages, trigger);
+		std::uint64_t total_pages = 1;
+		for (const auto extent : {parameters->Flash_Channel_Count, parameters->Chip_No_Per_Channel,
+			parameters->Flash_Parameters.Die_No_Per_Chip, parameters->Flash_Parameters.Plane_No_Per_Die, blocks, pages}) {
+			if (extent == 0 || total_pages > std::numeric_limits<unsigned int>::max() / extent) {
+				throw std::invalid_argument("Temperature placement geometry exceeds MQSim page counters or has an empty dimension");
+			}
+			total_pages *= extent;
+		}
+		if (parameters->Flash_Parameters.Page_Capacity < SECTOR_SIZE_IN_BYTE
+			|| parameters->Flash_Parameters.Page_Capacity % SECTOR_SIZE_IN_BYTE != 0) {
+			throw std::invalid_argument("Temperature placement requires a positive integral number of sectors per page");
+		}
+		if (!std::isfinite(parameters->Overprovisioning_Ratio) || parameters->Overprovisioning_Ratio < 0
+			|| parameters->Overprovisioning_Ratio >= 1) throw std::invalid_argument("Temperature placement requires overprovisioning in [0,1)");
+		const unsigned int sectors = parameters->Flash_Parameters.Page_Capacity / SECTOR_SIZE_IN_BYTE;
+		const unsigned int mapping_entry_bytes = static_cast<unsigned int>(std::ceil((std::log2(static_cast<double>(total_pages)) + sectors) / 8));
+		temperature_mapping_entries_per_page = parameters->Flash_Parameters.Page_Capacity / mapping_entry_bytes;
+		if (temperature_mapping_entries_per_page == 0) throw std::invalid_argument("No translation entry fits in a flash page");
+		const std::uint64_t logical_pages_per_plane = static_cast<std::uint64_t>(std::ceil(
+			static_cast<double>(blocks) * pages * (1 - parameters->Overprovisioning_Ratio)));
+		const std::uint64_t mapping_pages_per_plane = (logical_pages_per_plane + temperature_mapping_entries_per_page - 1)
+			/ temperature_mapping_entries_per_page + streams;
+		SSD_Components::Flash_Block_Manager_Base::Validate_temperature_live_capacity(streams, blocks, pages, trigger,
+			logical_pages_per_plane + mapping_pages_per_plane);
+		if (parameters->HostInterface_Type == HostInterface_Types::NVME) {
+			const auto validate_ids = [](const std::uint32_t* ids, int count, unsigned int extent) {
+				if (ids == NULL || count <= 0) throw std::invalid_argument("Temperature placement requires nonempty resource assignments");
+				std::set<unsigned int> unique;
+				for (int i = 0; i < count; ++i) {
+					if (ids[i] >= extent || !unique.insert(ids[i]).second)
+						throw std::invalid_argument("Temperature placement resource IDs must be unique and within geometry");
+				}
+			};
+			for (const auto flow : *io_flows) {
+				if (flow == NULL) throw std::invalid_argument("Null temperature placement I/O flow");
+				validate_ids(flow->Channel_IDs, flow->Channel_No, parameters->Flash_Channel_Count);
+				validate_ids(flow->Chip_IDs, flow->Chip_No, parameters->Chip_No_Per_Channel);
+				validate_ids(flow->Die_IDs, flow->Die_No, parameters->Flash_Parameters.Die_No_Per_Chip);
+				validate_ids(flow->Plane_IDs, flow->Plane_No, parameters->Flash_Parameters.Plane_No_Per_Die);
+			}
+		}
+	}
 	SSD_Device *device = this;
 	my_instance = device; //used for static functions
 	Simulator->AddObject(device);
@@ -111,11 +177,19 @@ SSD_Device::SSD_Device(Device_Parameter_Set *parameters, std::vector<IO_Flow_Par
 		delete[] write_latencies;
 
 		//Steps 4 - 8: create FTL components and connect them together
+		// Use the same stream partitioning for firmware and address mapping.
+		if (io_flows->size() > std::numeric_limits<unsigned int>::max()) {
+			throw std::invalid_argument("Too many I/O flows for the device stream count");
+		}
+		const unsigned int stream_count = parameters->HostInterface_Type == HostInterface_Types::SATA
+			? 1 : static_cast<unsigned int>(io_flows->size());
 		SSD_Components::FTL *ftl = new SSD_Components::FTL(device->ID() + ".FTL", NULL, parameters->Flash_Channel_Count,
 														   parameters->Chip_No_Per_Channel, parameters->Flash_Parameters.Die_No_Per_Chip, parameters->Flash_Parameters.Plane_No_Per_Die,
 														   parameters->Flash_Parameters.Block_No_Per_Plane, parameters->Flash_Parameters.Page_No_Per_Block,
 														   parameters->Flash_Parameters.Page_Capacity / SECTOR_SIZE_IN_BYTE, average_flash_read_latency, average_flash_write_latency, parameters->Overprovisioning_Ratio,
-														   parameters->Flash_Parameters.Block_PE_Cycles_Limit, parameters->Seed++);
+														   parameters->Flash_Parameters.Block_PE_Cycles_Limit, parameters->Seed++, stream_count,
+														   parameters->Temperature_Aware_Placement_Enabled, parameters->Temperature_History_Window_Size,
+														   parameters->Temperature_Warm_Threshold, parameters->Temperature_Hot_Threshold);
 		ftl->PHY = (SSD_Components::NVM_PHY_ONFI *)PHY;
 		Simulator->AddObject(ftl);
 		device->Firmware = ftl;
@@ -183,10 +257,14 @@ SSD_Device::SSD_Device(Device_Parameter_Set *parameters, std::vector<IO_Flow_Par
 		//Step 6: create Flash_Block_Manager
 		SSD_Components::Flash_Block_Manager_Base *fbm;
 		fbm = new SSD_Components::Flash_Block_Manager(NULL, parameters->Flash_Parameters.Block_PE_Cycles_Limit,
-													  (unsigned int)io_flows->size(), parameters->Flash_Channel_Count, parameters->Chip_No_Per_Channel,
+													  parameters->Temperature_Aware_Placement_Enabled ? stream_count : (unsigned int)io_flows->size(), parameters->Flash_Channel_Count, parameters->Chip_No_Per_Channel,
 													  parameters->Flash_Parameters.Die_No_Per_Chip, parameters->Flash_Parameters.Plane_No_Per_Die,
-													  parameters->Flash_Parameters.Block_No_Per_Plane, parameters->Flash_Parameters.Page_No_Per_Block);
+													  parameters->Flash_Parameters.Block_No_Per_Plane, parameters->Flash_Parameters.Page_No_Per_Block,
+													  parameters->Temperature_Aware_Placement_Enabled);
 		ftl->BlockManager = fbm;
+		fbm->Set_accounting_firmware(ftl);
+		static_cast<SSD_Components::NVM_PHY_ONFI_NVDDR2*>(device->PHY)->Set_accounting_firmware(ftl,
+			parameters->Flash_Parameters.Page_Capacity);
 
 		//Step 7: create Address_Mapping_Unit
 		SSD_Components::Address_Mapping_Unit_Base *amu;
@@ -194,14 +272,12 @@ SSD_Device::SSD_Device(Device_Parameter_Set *parameters, std::vector<IO_Flow_Par
 		std::vector<std::vector<flash_chip_ID_type>> flow_chip_id_assignments;
 		std::vector<std::vector<flash_die_ID_type>> flow_die_id_assignments;
 		std::vector<std::vector<flash_plane_ID_type>> flow_plane_id_assignments;
-		unsigned int stream_count = 0;
 		for (unsigned int i = 0; i < io_flows->size(); i++)
 		{
 			switch (parameters->HostInterface_Type)
 			{
 			case HostInterface_Types::SATA:
 			{
-				stream_count = 1;
 				std::vector<flash_channel_ID_type> channel_ids;
 				flow_channel_id_assignments.push_back(channel_ids);
 				for (unsigned int j = 0; j < parameters->Flash_Channel_Count; j++)
@@ -230,7 +306,6 @@ SSD_Device::SSD_Device(Device_Parameter_Set *parameters, std::vector<IO_Flow_Par
 			}
 			case HostInterface_Types::NVME:
 			{
-				stream_count = (unsigned int)io_flows->size();
 				std::vector<flash_channel_ID_type> channel_ids;
 				flow_channel_id_assignments.push_back(channel_ids);
 				for (int j = 0; j < (*io_flows)[i]->Channel_No; j++)
@@ -267,6 +342,31 @@ SSD_Device::SSD_Device(Device_Parameter_Set *parameters, std::vector<IO_Flow_Par
 																					 flow_channel_id_assignments, flow_chip_id_assignments, flow_die_id_assignments, flow_plane_id_assignments,
 																					 parameters->Flash_Parameters.Block_No_Per_Plane, parameters->Flash_Parameters.Page_No_Per_Block,
 																					 parameters->Flash_Parameters.Page_Capacity / SECTOR_SIZE_IN_BYTE, parameters->Overprovisioning_Ratio);
+		if (parameters->Temperature_Aware_Placement_Enabled) {
+			typedef std::tuple<flash_channel_ID_type, flash_chip_ID_type, flash_die_ID_type, flash_plane_ID_type> Plane_key;
+			std::map<Plane_key, std::uint64_t> maximum_live_pages;
+			const auto ceil_divide = [](std::uint64_t value, std::uint64_t divisor) {
+				return value / divisor + (value % divisor != 0);
+			};
+			for (unsigned int stream = 0; stream < stream_count; ++stream) {
+				const std::uint64_t sectors = Utils::Logical_Address_Partitioning_Unit::LHA_count_allocate_to_flow_from_device_view(stream);
+				const std::uint64_t logical_pages = ceil_divide(sectors, parameters->Flash_Parameters.Page_Capacity / SECTOR_SIZE_IN_BYTE);
+				const std::uint64_t assigned_planes = static_cast<std::uint64_t>(flow_channel_id_assignments[stream].size())
+					* flow_chip_id_assignments[stream].size() * flow_die_id_assignments[stream].size() * flow_plane_id_assignments[stream].size();
+				const std::uint64_t bound = ceil_divide(logical_pages, assigned_planes)
+					+ ceil_divide(ceil_divide(logical_pages, temperature_mapping_entries_per_page), assigned_planes);
+				for (const auto channel : flow_channel_id_assignments[stream])
+					for (const auto chip : flow_chip_id_assignments[stream])
+						for (const auto die : flow_die_id_assignments[stream])
+							for (const auto plane : flow_plane_id_assignments[stream])
+								maximum_live_pages[std::make_tuple(channel, chip, die, plane)] += bound;
+			}
+			for (const auto& plane : maximum_live_pages) {
+				SSD_Components::Flash_Block_Manager_Base::Validate_temperature_live_capacity(stream_count,
+					parameters->Flash_Parameters.Block_No_Per_Plane, parameters->Flash_Parameters.Page_No_Per_Block,
+					temperature_gc_trigger_blocks, plane.second);
+			}
+		}
 		switch (parameters->Address_Mapping)
 		{
 		case SSD_Components::Flash_Address_Mapping_Type::PAGE_LEVEL:
@@ -307,7 +407,8 @@ SSD_Device::SSD_Device(Device_Parameter_Set *parameters, std::vector<IO_Flow_Par
 															 parameters->Flash_Channel_Count, parameters->Chip_No_Per_Channel,
 															 parameters->Flash_Parameters.Die_No_Per_Chip, parameters->Flash_Parameters.Plane_No_Per_Die,
 															 parameters->Flash_Parameters.Block_No_Per_Plane, parameters->Flash_Parameters.Page_No_Per_Block,
-															 parameters->Flash_Parameters.Page_Capacity / SECTOR_SIZE_IN_BYTE, parameters->Use_Copyback_for_GC, max_rho, 10,
+															 parameters->Flash_Parameters.Page_Capacity / SECTOR_SIZE_IN_BYTE, parameters->Use_Copyback_for_GC, max_rho, max_ongoing_gc_requests_per_plane,
+															 parameters->Dynamic_Wearleveling_Enabled, parameters->Static_Wearleveling_Enabled, parameters->Static_Wearleveling_Threshold,
 															 parameters->Seed++);
 		Simulator->AddObject(gcwl);
 		fbm->Set_GC_and_WL_Unit(gcwl);

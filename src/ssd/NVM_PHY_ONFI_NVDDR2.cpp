@@ -2,6 +2,7 @@
 #include "../sim/Engine.h"
 #include "NVM_PHY_ONFI_NVDDR2.h"
 #include "Stats.h"
+#include "FTL.h"
 
 namespace SSD_Components {
 	/*hack: using this style to emulate event/delegate*/
@@ -128,6 +129,21 @@ namespace SSD_Components {
 		channels[page_address.ChannelID]->Chips[page_address.ChipID]->Change_memory_status_preconditioning(&page_address, &lpa);
 	}
 	
+	bool NVM_PHY_ONFI_NVDDR2::Can_issue_on_die(flash_channel_ID_type channel, flash_chip_ID_type chip, flash_die_ID_type die, bool suspension_required) const
+	{
+		const auto& record = bookKeepingTable[channel][chip];
+		const auto& target = record.Die_book_keeping_records[die];
+		if (target.Free) return true;
+		// Suspend only a fully transferred, sole active command. Other dies
+		// remain eligible when free; do not reset their active-work accounting.
+		if (!suspension_required || record.HasSuspend || target.Suspended || record.No_of_active_dies != 1
+			|| !record.OngoingDieCMDTransfers.empty() || target.Expected_finish_time <= Simulator->Time()
+			|| target.ActiveTransactions.empty()) return false;
+		const auto type = target.ActiveTransactions.front()->Type;
+		return (record.Status == ChipStatus::WRITING && type == Transaction_Type::WRITE)
+			|| (record.Status == ChipStatus::ERASING && type == Transaction_Type::ERASE);
+	}
+
 	void NVM_PHY_ONFI_NVDDR2::Send_command_to_chip(std::list<NVM_Transaction_Flash*>& transaction_list)
 	{
 		ONFI_Channel_NVDDR2* target_channel = channels[transaction_list.front()->Address.ChannelID];
@@ -159,9 +175,7 @@ namespace SSD_Components {
 				}
 				targetChip->Suspend(transaction_list.front()->Address.DieID);
 				dieBKE->PrepareSuspend();
-				if (chipBKE->OngoingDieCMDTransfers.size()) {
-					chipBKE->PrepareSuspend();
-				}
+				chipBKE->PrepareSuspend();
 			} else {
 				PRINT_ERROR("Read suspension is not supported!")
 			}
@@ -172,7 +186,17 @@ namespace SSD_Components {
 		for (std::list<NVM_Transaction_Flash*>::iterator it = transaction_list.begin();
 			it != transaction_list.end(); it++) {
 			dieBKE->ActiveTransactions.push_back(*it);
-			dieBKE->ActiveCommand->Address.push_back((*it)->Address);
+			if ((*it)->Type == Transaction_Type::WRITE
+				&& static_cast<NVM_Transaction_Flash_WR*>(*it)->ExecutionMode == WriteExecutionModeType::COPYBACK) {
+				const NVM_Transaction_Flash_WR* write = static_cast<NVM_Transaction_Flash_WR*>(*it);
+				const auto& source = write->Copyback_source_address;
+				if (!write->Has_copyback_source || source.ChannelID != write->Address.ChannelID
+					|| source.ChipID != write->Address.ChipID || source.DieID != write->Address.DieID
+					|| source.PlaneID != write->Address.PlaneID) {
+					throw std::logic_error("Copyback requires source and destination in the same plane");
+				}
+				dieBKE->ActiveCommand->Address.push_back(source);
+			} else dieBKE->ActiveCommand->Address.push_back((*it)->Address);
 			NVM::FlashMemory::PageMetadata metadata;
 			metadata.LPA = (*it)->LPA;
 			dieBKE->ActiveCommand->Meta_data.push_back(metadata);
@@ -253,7 +277,7 @@ namespace SSD_Components {
 						Stats::IssuedCopybackReadCMD++;
 						dieBKE->ActiveCommand->CommandCode = CMD_READ_PAGE_COPYBACK;
 					} else {
-						Stats::IssuedMultiplaneCopybackProgramCMD++;
+						Stats::IssuedMultiplaneCopybackReadCMD++;
 						dieBKE->ActiveCommand->CommandCode = CMD_READ_PAGE_COPYBACK_MULTIPLANE;
 					}
 
@@ -381,7 +405,9 @@ namespace SSD_Components {
 				//DEBUG2("Chip " << targetChip->ChannelID << ", " << targetChip->ChipID << ", " << dieBKE->ActiveTransactions.front()->Address.DieID <<  ": PROGRAM_CMD_ADDR_DATA_TRANSFERRED " )
 				targetChip->EndCMDDataInXfer(dieBKE->ActiveCommand);
 				for (auto &tr : dieBKE->ActiveTransactions) {
-					tr->STAT_execution_time = dieBKE->Expected_finish_time - Simulator->Time();
+					if (static_cast<NVM_Transaction_Flash_WR*>(tr)->ExecutionMode == WriteExecutionModeType::COPYBACK) {
+						tr->STAT_execution_time += dieBKE->Expected_finish_time - Simulator->Time();
+					} else tr->STAT_execution_time = dieBKE->Expected_finish_time - Simulator->Time();
 				}
 				chipBKE->OngoingDieCMDTransfers.pop();
 				chipBKE->No_of_active_dies++;
@@ -438,6 +464,9 @@ namespace SSD_Components {
 		In addition, they are just used for GC purpose. */
 		if (WaitingCopybackWrites[channel_id].size() > 0) {
 			DieBookKeepingEntry* waitingBKE = WaitingCopybackWrites[channel_id].front();
+			for (const auto transaction : waitingBKE->ActiveTransactions) {
+				transaction->STAT_transfer_time += channels[channel_id]->ProgramCommandTime[waitingBKE->ActiveTransactions.size()];
+			}
 			targetChip = channels[channel_id]->Chips[waitingBKE->ActiveTransactions.front()->Address.ChipID];
 			ChipBookKeepingEntry* waitingChipBKE = &bookKeepingTable[channel_id][targetChip->ChipID];
 			if (waitingBKE->ActiveTransactions.size() > 1) {
@@ -529,6 +558,16 @@ namespace SSD_Components {
 			break;
 		case CMD_READ_PAGE_COPYBACK:
 		case CMD_READ_PAGE_COPYBACK_MULTIPLANE:
+		{
+			// The internal read has finished at the source. Retain its metadata
+			// and change only the command addresses for the program phase.
+			std::size_t index = 0;
+			for (const auto transaction : dieBKE->ActiveTransactions) {
+				if (command->Meta_data[index].LPA != transaction->LPA) {
+					throw std::logic_error("Copyback metadata differs from its locked logical page");
+				}
+				command->Address[index++] = transaction->Address;
+			}
 			chipBKE->No_of_active_dies--;
 			if (chipBKE->No_of_active_dies == 0)
 				chipBKE->Status = ChipStatus::WAIT_FOR_COPYBACK_CMD;
@@ -568,8 +607,9 @@ namespace SSD_Components {
 				targetTransaction->STAT_TransferTime += NVDDR2DataOutTransferTime(targetTransaction->SizeInByte, channels[targetChip->ChannelID]);
 #endif
 			}
-			else _my_instance->WaitingCopybackWrites->push_back(dieBKE);
+			else _my_instance->WaitingCopybackWrites[chip->ChannelID].push_back(dieBKE);
 			break;
+		}
 		case CMD_PROGRAM_PAGE:
 		case CMD_PROGRAM_PAGE_MULTIPLANE:
 		case CMD_PROGRAM_PAGE_COPYBACK:
@@ -581,6 +621,11 @@ namespace SSD_Components {
 				it != dieBKE->ActiveTransactions.end(); it++, i++)
 			{
 				((NVM_Transaction_Flash_WR*)(*it))->Content = command->Meta_data[i].LPA;
+				// NAND has executed this page program. Count once per transaction
+				// before completion callbacks can change mappings/block state.
+				if (_my_instance->accounting_firmware != NULL) {
+					_my_instance->accounting_firmware->Record_physical_program(*it, _my_instance->accounting_page_capacity_bytes);
+				}
 				_my_instance->broadcastTransactionServicedSignal(*it);
 			}
 			dieBKE->ActiveTransactions.clear();
@@ -650,7 +695,7 @@ namespace SSD_Components {
 					this, bookKeepingEntry, (int)NVDDR2_SimEventType::READ_CMD_ADDR_TRANSFERRED);
 				break;
 			case Transaction_Type::WRITE:
-				if (((NVM_Transaction_Flash_WR*)bookKeepingEntry->ActiveTransactions.front())->RelatedRead == NULL) {
+				if (((NVM_Transaction_Flash_WR*)bookKeepingEntry->ActiveTransactions.front())->ExecutionMode == WriteExecutionModeType::SIMPLE) {
 					chip->StartCMDDataInXfer();
 					bookKeepingTable[chip->ChannelID][chip->ChipID].Status = ChipStatus::CMD_DATA_IN;
 					Simulator->Register_sim_event(Simulator->Time() + bookKeepingEntry->DieInterleavedTime,
@@ -679,8 +724,11 @@ namespace SSD_Components {
 		//DEBUG2("Chip " << chip->ChannelID << ", " << chip->ChipID << ": resume command " )
 		for (unsigned int i = 0; i < die_no_per_chip; i++) {
 			DieBookKeepingEntry *dieBKE = &chipBKE->Die_book_keeping_records[i];
+			if (!dieBKE->Suspended) continue;
 			//Since the time required to send the resume command is very small, MQSim ignores it to simplify the simulation
 			dieBKE->PrepareResume();
+			++chipBKE->No_of_active_dies;
+			chipBKE->Expected_command_exec_finish_time = dieBKE->Expected_finish_time;
 			chipBKE->PrepareResume();
 			chip->Resume(dieBKE->ActiveCommand->Address[0].DieID);
 			switch (dieBKE->ActiveCommand->CommandCode) {

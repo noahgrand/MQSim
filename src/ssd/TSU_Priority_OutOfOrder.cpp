@@ -24,11 +24,11 @@ TSU_Priority_OutOfOrder::TSU_Priority_OutOfOrder(const sim_object_id_type &id,
                ChipNoPerChannel,
                DieNoPerChip,
                PlaneNoPerDie,
+               EraseSuspensionEnabled,
+               ProgramSuspensionEnabled,
                WriteReasonableSuspensionTimeForRead,
                EraseReasonableSuspensionTimeForRead,
-               EraseReasonableSuspensionTimeForWrite,
-               EraseSuspensionEnabled,
-               ProgramSuspensionEnabled)
+               EraseReasonableSuspensionTimeForWrite)
 {
     UserReadTRQueue = new Flash_Transaction_Queue **[channel_count];
     UserWriteTRQueue = new Flash_Transaction_Queue **[channel_count];
@@ -111,6 +111,19 @@ TSU_Priority_OutOfOrder::~TSU_Priority_OutOfOrder()
 
 void TSU_Priority_OutOfOrder::Start_simulation()
 {
+}
+
+std::uint64_t TSU_Priority_OutOfOrder::Get_pending_transaction_count() const
+{
+	std::uint64_t count = opened_scheduling_reqs > 0 ? transaction_receive_slots.size() : 0;
+	for (unsigned int ch = 0; ch < channel_count; ++ch)
+		for (unsigned int chip = 0; chip < chip_no_per_channel; ++chip) {
+			count += GCReadTRQueue[ch][chip].size() + GCWriteTRQueue[ch][chip].size() + GCEraseTRQueue[ch][chip].size()
+				+ MappingReadTRQueue[ch][chip].size() + MappingWriteTRQueue[ch][chip].size();
+			for (unsigned int priority = 0; priority < IO_Flow_Priority_Class::NUMBER_OF_PRIORITY_LEVELS; ++priority)
+				count += UserReadTRQueue[ch][chip][priority].size() + UserWriteTRQueue[ch][chip][priority].size();
+		}
+	return count;
 }
 
 void TSU_Priority_OutOfOrder::Validate_simulation_config()
@@ -415,6 +428,7 @@ bool TSU_Priority_OutOfOrder::service_read_transaction(NVM::FlashMemory::Flash_C
             return false;
         }
         suspensionRequired = true;
+        break;
     case ChipStatus::ERASING:
         if (!eraseSuspensionEnabled || _NVMController->HasSuspendedCommand(chip))
         {
@@ -425,13 +439,12 @@ bool TSU_Priority_OutOfOrder::service_read_transaction(NVM::FlashMemory::Flash_C
             return false;
         }
         suspensionRequired = true;
+        break;
     default:
         return false;
     }
 
-    issue_command_to_chip(sourceQueue1, sourceQueue2, Transaction_Type::READ, suspensionRequired);
-
-    return true;
+    return issue_command_to_chip(sourceQueue1, sourceQueue2, Transaction_Type::READ, suspensionRequired);
 }
 
 Flash_Transaction_Queue *TSU_Priority_OutOfOrder::get_next_write_service_queue(NVM::FlashMemory::Flash_Chip *chip)
@@ -470,6 +483,7 @@ Flash_Transaction_Queue *TSU_Priority_OutOfOrder::get_next_write_service_queue(N
 
 bool TSU_Priority_OutOfOrder::service_write_transaction(NVM::FlashMemory::Flash_Chip *chip)
 {
+	if (service_mapping_write_transaction(chip, MappingWriteTRQueue[chip->ChannelID][chip->ChipID])) return true;
     Flash_Transaction_Queue *sourceQueue1 = NULL, *sourceQueue2 = NULL;
 
     //If flash transactions related to GC are prioritzed (non-preemptive execution mode of GC), then GC queues are checked first
@@ -526,13 +540,12 @@ bool TSU_Priority_OutOfOrder::service_write_transaction(NVM::FlashMemory::Flash_
         if (_NVMController->Expected_finish_time(chip) - Simulator->Time() < eraseReasonableSuspensionTimeForWrite)
             return false;
         suspensionRequired = true;
+        break;
     default:
         return false;
     }
 
-    issue_command_to_chip(sourceQueue1, sourceQueue2, Transaction_Type::WRITE, suspensionRequired);
-
-    return true;
+    return issue_command_to_chip(sourceQueue1, sourceQueue2, Transaction_Type::WRITE, suspensionRequired);
 }
 
 bool TSU_Priority_OutOfOrder::service_erase_transaction(NVM::FlashMemory::Flash_Chip *chip)

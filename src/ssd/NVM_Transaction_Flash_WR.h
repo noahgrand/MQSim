@@ -31,6 +31,9 @@ namespace SSD_Components
 		NVM::memory_content_type Content; //The content of this transaction
 		NVM_Transaction_Flash_RD* RelatedRead; //If this write request must be preceded by a read (for partial page write), this variable is used to point to the corresponding read request
 		NVM_Transaction_Flash_ER* RelatedErase;
+		// Copyback reads the source before programming Address (the destination).
+		bool Has_copyback_source = false;
+		NVM::FlashMemory::Physical_Page_Address Copyback_source_address;
 		page_status_type write_sectors_bitmap;
 		data_timestamp_type DataTimeStamp;
 		WriteExecutionModeType ExecutionMode;

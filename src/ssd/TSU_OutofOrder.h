@@ -36,6 +36,7 @@ public:
 	~TSU_OutOfOrder();
 
 	void Schedule();
+	std::uint64_t Get_pending_transaction_count() const override;
 
 	void Start_simulation();
 	void Validate_simulation_config();

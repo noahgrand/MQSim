@@ -45,6 +45,8 @@ namespace SSD_Components
 	{
 	public:
 		Cached_Mapping_Table(unsigned int capacity);
+		std::vector<std::pair<stream_id_type, LPA_type>> Get_dirty_entries() const;
+		std::uint64_t Get_waiting_entry_count() const;
 		~Cached_Mapping_Table();
 		bool Exists(const stream_id_type streamID, const LPA_type lpa);
 		PPA_type Retrieve_ppa(const stream_id_type streamID, const LPA_type lpa);
@@ -90,6 +92,7 @@ namespace SSD_Components
 		unsigned int CMT_entry_size;
 		unsigned int Translation_entries_per_page;
 		Cached_Mapping_Table* CMT;
+		bool Owns_CMT;
 		unsigned int No_of_inserted_entries_in_preconditioning;
 
 		/*The logical to physical address mapping of all data pages that is implemented based on the DFTL (Gupta et al., ASPLOS 2009(
@@ -153,7 +156,11 @@ namespace SSD_Components
 		void Translate_lpa_to_ppa_and_dispatch(const std::list<NVM_Transaction*>& transactionList);
 		void Get_data_mapping_info_for_gc(const stream_id_type stream_id, const LPA_type lpa, PPA_type& ppa, page_status_type& page_state);
 		void Get_translation_mapping_info_for_gc(const stream_id_type stream_id, const MVPN_type mvpn, MPPN_type& mppa, sim_time_type& timestamp);
-		void Allocate_new_page_for_gc(NVM_Transaction_Flash_WR* transaction, bool is_translation_page);
+		bool Allocate_new_page_for_gc(NVM_Transaction_Flash_WR* transaction, bool is_translation_page) override;
+		std::uint64_t Get_pending_capacity_transaction_count(int stream = -1) const override;
+		Mapping_Drain_State Get_drain_state() const override;
+		bool Flush_one_dirty_mapping_page() override;
+		std::uint64_t Get_pending_capacity_transaction_count(const NVM::FlashMemory::Physical_Page_Address& plane) const override;
 
 		void Store_mapping_table_on_flash_at_start();
 		LPA_type Get_logical_pages_count(stream_id_type stream_id);
@@ -169,21 +176,25 @@ namespace SSD_Components
 		void Start_servicing_writes_for_overfull_plane(const NVM::FlashMemory::Physical_Page_Address plane_address);
 	private:
 		static Address_Mapping_Unit_Page_Level* _my_instance;
+		Cached_Mapping_Table* shared_cmt = nullptr;
 		unsigned int cmt_capacity;
 		AddressMappingDomain** domains;
 		unsigned int CMT_entry_size, GTD_entry_size;//In CMT MQSim stores (lpn, ppn, page status bits) but in GTD it only stores (ppn, page status bits)
 		void allocate_plane_for_user_write(NVM_Transaction_Flash_WR* transaction);
-		void allocate_page_in_plane_for_user_write(NVM_Transaction_Flash_WR* transaction, bool is_for_gc);
+		bool allocate_page_in_plane_for_user_write(NVM_Transaction_Flash_WR* transaction, bool is_for_gc, Data_Temperature temperature);
 		void allocate_plane_for_translation_write(NVM_Transaction_Flash* transaction);
 		void allocate_page_in_plane_for_translation_write(NVM_Transaction_Flash* transaction, MVPN_type mvpn, bool is_for_gc);
 		void allocate_plane_for_preconditioning(stream_id_type stream_id, LPA_type lpn, NVM::FlashMemory::Physical_Page_Address& targetAddress);
 		bool request_mapping_entry(const stream_id_type streamID, const LPA_type lpn);
 		static void handle_transaction_serviced_signal_from_PHY(NVM_Transaction_Flash* transaction);
 		bool translate_lpa_to_ppa(stream_id_type streamID, NVM_Transaction_Flash* transaction);
-		std::set<NVM_Transaction_Flash_WR*>**** Write_transactions_for_overfull_planes;
+		// Non-owning capacity wait sets: user/cache writes, synthesized reads,
+		// and data GC/WL destinations waiting for space in the selected plane.
+		std::set<NVM_Transaction_Flash*>**** Transactions_for_overfull_planes;
 
 		void generate_flash_read_request_for_mapping_data(const stream_id_type streamID, const LPA_type lpn);
 		void generate_flash_writeback_request_for_mapping_data(const stream_id_type streamID, const LPA_type lpn);
+		void writeback_evicted_mapping_entry(LPA_type lpa, const CMTSlotType& entry);
 
 		unsigned int no_of_translation_entries_per_page;
 		MVPN_type get_MVPN(const LPA_type lpn, stream_id_type stream_id);
@@ -197,6 +208,7 @@ namespace SSD_Components
 		void manage_mapping_transaction_facing_barrier(stream_id_type stream_id, MVPN_type mvpn, bool read);
 		bool is_lpa_locked_for_gc(stream_id_type stream_id, LPA_type lpa);
 		bool is_mvpn_locked_for_gc(stream_id_type stream_id, MVPN_type mvpn);
+		unsigned int Get_preconditioning_block_goal(const NVM::FlashMemory::Physical_Page_Address& plane_address) const;
 	};
 
 }
