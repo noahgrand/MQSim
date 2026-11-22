@@ -49,6 +49,9 @@ $ MQSim.exe -i <SSD Configuration File> -w <Workload Definition File>
 
 ### Optional temperature-aware placement
 
+Start with the [illustrated feature overview](docs/overview.md).
+It explains the results, code locations, detailed documents, and unresolved audit findings.
+
 Temperature-aware placement separates hot, warm, and cold user data using recent
 host writes. It is disabled by default and supports `Address_Mapping=PAGE_LEVEL`.
 See [configuration, placement semantics, scope, and costs](docs/temperature-aware-placement.md)

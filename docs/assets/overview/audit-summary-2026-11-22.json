@@ -1,0 +1,43 @@
+{
+  "audit_date": "2026-11-22",
+  "source_bundle": "audit-2026-11-22",
+  "status": "Unresolved findings. Candidate scheduler correction is external, not committed.",
+  "findings": [
+    "Priority scheduler deadlock: six failures in the committed 112-case matrix.",
+    "Inherited deletion-type mismatch: strict ASAN runs abort; upstream confirms the defect.",
+    "Unsupported 128-sector page is accepted and aliases sector 64 to sector 0."
+  ],
+  "recorded_results": {
+    "unpatched-matrix-results.json": {
+      "cases": 112,
+      "failures": 6
+    },
+    "gnu-matrix-results.json": {
+      "cases": 112,
+      "failures": 0
+    },
+    "msvc-matrix-results.json": {
+      "cases": 48,
+      "failures": 0
+    },
+    "asan-strict-results.json": {
+      "cases": 48,
+      "failures": 48
+    },
+    "asan-matrix-results.json": {
+      "cases": 48,
+      "failures": 0
+    },
+    "long-stress-results.json": {
+      "cases": 24,
+      "failures": 0
+    },
+    "page-size-results.json": {
+      "cases": 16,
+      "failures": 0
+    },
+    "long_stress_host_requests": 1152000,
+    "scope": "Committed source unchanged. Candidate scheduler correction exists only in isolated audit snapshot. ASAN diagnostic results suppress new_delete_type_mismatch and disable leak detection.",
+    "head": "0a972583c61a1d8641ad8f4107bfd6061441581d"
+  }
+}
