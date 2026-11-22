@@ -47,6 +47,23 @@ $ MQSim.exe -i <SSD Configuration File> -w <Workload Definition File>
 
 ## MQSim Execution Configurations 
 
+### Optional temperature-aware placement
+
+Temperature-aware placement separates hot, warm, and cold user data using recent
+host writes. It is disabled by default and supports `Address_Mapping=PAGE_LEVEL`.
+See [configuration, placement semantics, scope, and costs](docs/temperature-aware-placement.md)
+and [XML metrics and measurement limitations](docs/temperature-aware-reporting.md).
+Standalone runs now default to a finite-workload flush-and-drain endpoint.
+Use `--measurement-endpoint snapshot` for unflushed reporting, and require
+`Drain_Verified=true` for drained WAF comparisons. See the
+[endpoint protocol and measurement method](docs/temperature-aware-endpoint.md).
+See [validation and exploratory benchmark results](docs/temperature-aware-validation.md):
+the tested hot/cold workload improves WAF, while uniform writes regress.
+The [final project report](docs/temperature-aware-project-report.md) brings together
+the design, implementation, measurement method, results, and limitations.
+The [commit plan and progress notes](docs/temperature-aware-commit-plan.md) divide
+the implementation into seven dependency-ordered review steps.
+
 You can specify your preferred SSD configuration in the XML format. If the SSD configuration file specified in the command line does not exist, MQSim will create a sample XML file in the specified path. Here are the definitions of configuration parameters available in the XML file:
 
 ### Host
