@@ -7,6 +7,7 @@
 #include "User_Request.h"
 #include "NVM_Firmware.h"
 #include "NVM_PHY_ONFI.h"
+#include "Stats.h"
 #include "../utils/Workload_Statistics.h"
 
 namespace SSD_Components
@@ -37,6 +38,8 @@ namespace SSD_Components
 		void Connect_to_user_memory_transaction_serviced_signal(MemoryTransactionServicedSignalHanderType);
 		void Set_host_interface(Host_Interface_Base* host_interface);
 		virtual void Do_warmup(std::vector<Utils::Workload_Statistics*> workload_stats) = 0;
+		virtual Cache_Drain_State Get_drain_state() const { return Cache_Drain_State(); }
+		virtual bool Flush_one_dirty_page() { return false; }
 	protected:
 		static Data_Cache_Manager_Base* _my_instance;
 		Host_Interface_Base* host_interface;

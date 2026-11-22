@@ -10,10 +10,14 @@
 namespace SSD_Components
 {
 	class Data_Cache_Manager_Base;
+	class User_Request;
 	class NVM_Firmware : public MQSimEngine::Sim_Object
 	{
 	public:
 		NVM_Firmware(const sim_object_id_type& id, Data_Cache_Manager_Base* data_cache_manager);
+		virtual ~NVM_Firmware();
+		// Called once at host arrival, before the cache changes the request.
+		virtual void Observe_host_write(const User_Request* request);
 		void Validate_simulation_config();
 		Data_Cache_Manager_Base* Data_cache_manager;
 		virtual LPA_type Convert_host_logical_address_to_device_address(LHA_type lha) = 0;

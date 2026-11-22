@@ -14,6 +14,7 @@ namespace SSD_Components
 	enum class Cache_Slot_Status { EMPTY, CLEAN, DIRTY_NO_FLASH_WRITEBACK, DIRTY_FLASH_WRITEBACK };
 	struct Data_Cache_Slot_Type
 	{
+		stream_id_type Stream_id;
 		unsigned long long State_bitmap_of_existing_sectors;
 		LPA_type LPA;
 		data_cache_content_type Content;
@@ -49,16 +50,20 @@ namespace SSD_Components
 		bool Full();
 		Data_Cache_Slot_Type Get_slot(const stream_id_type stream_id, const LPA_type lpn);
 		Data_Cache_Slot_Type Evict_one_dirty_slot();
+		Cache_Drain_State Get_drain_state() const;
 		Data_Cache_Slot_Type Evict_one_slot_lru();
 		void Change_slot_status_to_writeback(const stream_id_type stream_id, const LPA_type lpn);
 		void Remove_slot(const stream_id_type stream_id, const LPA_type lpn);
 		void Insert_read_data(const stream_id_type stream_id, const LPA_type lpn, const data_cache_content_type content, const data_timestamp_type timestamp, const page_status_type state_bitmap_of_read_sectors);
 		void Insert_write_data(const stream_id_type stream_id, const LPA_type lpn, const data_cache_content_type content, const data_timestamp_type timestamp, const page_status_type state_bitmap_of_write_sectors);
-		void Update_data(const stream_id_type stream_id, const LPA_type lpn, const data_cache_content_type content, const data_timestamp_type timestamp, const page_status_type state_bitmap_of_write_sectors);
+		// Read fills merge sectors without changing clean or pending-writeback state.
+		void Update_data(const stream_id_type stream_id, const LPA_type lpn, const data_cache_content_type content, const data_timestamp_type timestamp, const page_status_type state_bitmap_of_write_sectors, bool mark_dirty = true);
 	private:
 		std::unordered_map<LPA_type, Data_Cache_Slot_Type*> slots;
 		std::list<std::pair<LPA_type, Data_Cache_Slot_Type*>> lru_list;
 		unsigned int capacity_in_pages;
+		std::uint64_t dirty_pages = 0, writeback_pages = 0;
+		void Set_slot_status(Data_Cache_Slot_Type* slot, Cache_Slot_Status status);
 	};
 }
 

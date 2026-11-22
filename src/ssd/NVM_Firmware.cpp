@@ -7,6 +7,14 @@ namespace SSD_Components
 	{
 	}
 
+	NVM_Firmware::~NVM_Firmware()
+	{
+	}
+
+	void NVM_Firmware::Observe_host_write(const User_Request*)
+	{
+	}
+
 	void NVM_Firmware::Validate_simulation_config()
 	{
 	}

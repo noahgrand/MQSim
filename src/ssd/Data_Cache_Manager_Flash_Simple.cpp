@@ -29,9 +29,8 @@ namespace SSD_Components
 				delete dram_execution_queue[i].front();
 				dram_execution_queue[i].pop();
 			}
-			for (auto &req : waiting_user_requests_queue_for_dram_free_slot[i]) {
-				delete req;
-			}
+			// The host interface owns requests; this queue only borrows them.
+			waiting_user_requests_queue_for_dram_free_slot[i].clear();
 		}
 
 		delete data_cache;
@@ -48,6 +47,35 @@ namespace SSD_Components
 
 	void Data_Cache_Manager_Flash_Simple::Do_warmup(std::vector<Utils::Workload_Statistics*> workload_stats)
 	{
+	}
+
+	Cache_Drain_State Data_Cache_Manager_Flash_Simple::Get_drain_state() const
+	{
+		auto state = data_cache->Get_drain_state();
+		state.Backpressure_sectors = back_pressure_buffer_depth;
+		for (unsigned int stream = 0; stream < stream_count; ++stream) {
+			state.DRAM_transfers += dram_execution_queue[stream].size();
+			state.Waiting_requests += waiting_user_requests_queue_for_dram_free_slot[stream].size();
+		}
+		return state;
+	}
+
+	bool Data_Cache_Manager_Flash_Simple::Flush_one_dirty_page()
+	{
+		const auto state = Get_drain_state();
+		if (state.DRAM_transfers || state.Waiting_requests || state.Backpressure_sectors || state.Writeback_pages) return false;
+		const auto slot = data_cache->Evict_one_dirty_slot();
+		if (slot.Status == Cache_Slot_Status::EMPTY) return false;
+		auto writes = new std::list<NVM_Transaction*>;
+		const unsigned int sectors = count_sector_no_from_status_bitmap(slot.State_bitmap_of_existing_sectors);
+		writes->push_back(new NVM_Transaction_Flash_WR(Transaction_Source_Type::CACHE, slot.Stream_id,
+			sectors * SECTOR_SIZE_IN_BYTE, slot.LPA, NULL, IO_Flow_Priority_Class::URGENT, slot.Content,
+			slot.State_bitmap_of_existing_sectors, slot.Timestamp));
+		back_pressure_buffer_depth += sectors;
+		auto transfer = new Memory_Transfer_Info{sectors * SECTOR_SIZE_IN_BYTE, writes,
+			Data_Cache_Simulation_Event_Type::MEMORY_READ_FOR_CACHE_EVICTION_FINISHED, slot.Stream_id};
+		service_dram_access_request(transfer);
+		return true;
 	}
 
 	void Data_Cache_Manager_Flash_Simple::process_new_user_request(User_Request* user_request)
@@ -73,6 +101,7 @@ namespace SSD_Components
 							if (available_sectors_bitmap == tr->read_sectors_bitmap) {
 								user_request->Sectors_serviced_from_cache += count_sector_no_from_status_bitmap(tr->read_sectors_bitmap);
 								user_request->Transaction_list.erase(it++);//the ++ operation should happen here, otherwise the iterator will be part of the list after erasing it from the list
+								delete tr;
 							} else if (available_sectors_bitmap != 0) {
 								user_request->Sectors_serviced_from_cache += count_sector_no_from_status_bitmap(available_sectors_bitmap);
 								tr->read_sectors_bitmap = (tr->read_sectors_bitmap & ~available_sectors_bitmap);
@@ -154,7 +183,7 @@ namespace SSD_Components
 					Data_Cache_Slot_Type evicted_slot = data_cache->Evict_one_slot_lru();
 					if (evicted_slot.Status == Cache_Slot_Status::DIRTY_NO_FLASH_WRITEBACK) {
 						evicted_cache_slots->push_back(new NVM_Transaction_Flash_WR(Transaction_Source_Type::CACHE,
-							tr->Stream_id, count_sector_no_from_status_bitmap(evicted_slot.State_bitmap_of_existing_sectors) * SECTOR_SIZE_IN_BYTE,
+							evicted_slot.Stream_id, count_sector_no_from_status_bitmap(evicted_slot.State_bitmap_of_existing_sectors) * SECTOR_SIZE_IN_BYTE,
 							evicted_slot.LPA, NULL, IO_Flow_Priority_Class::URGENT, evicted_slot.Content, evicted_slot.State_bitmap_of_existing_sectors, evicted_slot.Timestamp));
 						cache_eviction_read_size_in_sectors += count_sector_no_from_status_bitmap(evicted_slot.State_bitmap_of_existing_sectors);
 						//DEBUG2("Evicting page" << evicted_slot.LPA << " from write buffer ")
@@ -165,11 +194,20 @@ namespace SSD_Components
 			dram_write_size_in_sectors += count_sector_no_from_status_bitmap(tr->write_sectors_bitmap);
 
 			//hot/cold data separation
-			if (bloom_filter[0].find(tr->LPA) == bloom_filter[0].end()) {
+			if (bloom_filter[tr->Stream_id].find(tr->LPA) == bloom_filter[tr->Stream_id].end()) {
+				// Destage the entire merged slot, including earlier buffered sectors.
+				const auto slot = data_cache->Get_slot(tr->Stream_id, tr->LPA);
+				tr->write_sectors_bitmap = slot.State_bitmap_of_existing_sectors;
+				tr->Data_and_metadata_size_in_byte = count_sector_no_from_status_bitmap(tr->write_sectors_bitmap) * SECTOR_SIZE_IN_BYTE;
+				tr->Content = slot.Content;
+				tr->DataTimeStamp = slot.Timestamp;
 				data_cache->Change_slot_status_to_writeback(tr->Stream_id, tr->LPA); //Eagerly write back cold data
 				flash_written_back_write_size_in_sectors += count_sector_no_from_status_bitmap(tr->write_sectors_bitmap);
-				bloom_filter[0].insert(tr->LPA);
+				bloom_filter[tr->Stream_id].insert(tr->LPA);
 				writeback_transactions.push_back(tr);
+			} else {
+				// The cache owns the buffered data; this transaction will not reach PHY.
+				delete tr;
 			}
 			user_request->Transaction_list.erase(it++);
 		}
@@ -206,7 +244,7 @@ namespace SSD_Components
 
 		//Reset control data structures used for hot/cold separation 
 		if (Simulator->Time() > next_bloom_filter_reset_milestone) {
-			bloom_filter[0].clear();
+			for (unsigned int stream = 0; stream < stream_count; ++stream) bloom_filter[stream].clear();
 			next_bloom_filter_reset_milestone = Simulator->Time() + bloom_filter_reset_step;
 		}
 	}
@@ -264,17 +302,15 @@ namespace SSD_Components
 					for (unsigned int i = 0; i < _my_instance->stream_count; i++) {
 						((Data_Cache_Manager_Flash_Simple*)_my_instance)->request_queue_turn++;
 						((Data_Cache_Manager_Flash_Simple*)_my_instance)->request_queue_turn %= ((Data_Cache_Manager_Flash_Simple*)_my_instance)->stream_count;
-						if (((Data_Cache_Manager_Flash_Simple*)_my_instance)->waiting_user_requests_queue_for_dram_free_slot[((Data_Cache_Manager_Flash_Simple*)_my_instance)->request_queue_turn].size() > 0) {
-							auto user_request = ((Data_Cache_Manager_Flash_Simple*)_my_instance)->waiting_user_requests_queue_for_dram_free_slot[((Data_Cache_Manager_Flash_Simple*)_my_instance)->request_queue_turn].begin();
-							((Data_Cache_Manager_Flash_Simple*)_my_instance)->write_to_destage_buffer(*user_request);
-							if ((*user_request)->Transaction_list.size() == 0) {
-								((Data_Cache_Manager_Flash_Simple*)_my_instance)->waiting_user_requests_queue_for_dram_free_slot[((Data_Cache_Manager_Flash_Simple*)_my_instance)->request_queue_turn].remove(*user_request);
-							}
-							//The traffic load on the backend is high and the waiting requests cannot be serviced
-							if (((Data_Cache_Manager_Flash_Simple*)_my_instance)->back_pressure_buffer_depth >= ((Data_Cache_Manager_Flash_Simple*)_my_instance)->back_pressure_buffer_max_depth) {
-								break;
-							}
+						auto manager = static_cast<Data_Cache_Manager_Flash_Simple*>(_my_instance);
+						auto& waiting = manager->waiting_user_requests_queue_for_dram_free_slot[manager->request_queue_turn];
+						while (!waiting.empty() && manager->back_pressure_buffer_depth < manager->back_pressure_buffer_max_depth) {
+							User_Request* request = waiting.front();
+							manager->write_to_destage_buffer(request);
+							if (!request->Transaction_list.empty()) break;
+							waiting.pop_front();
 						}
+						if (manager->back_pressure_buffer_depth >= manager->back_pressure_buffer_max_depth) break;
 					}
 					break;
 				}

@@ -64,9 +64,8 @@ namespace SSD_Components
 					delete dram_execution_queue[0].front();
 					dram_execution_queue[0].pop();
 				}
-				for (auto &req : waiting_user_requests_queue_for_dram_free_slot[0]) {
-					delete req;
-				}
+				// The host interface owns requests; this queue only borrows them.
+				waiting_user_requests_queue_for_dram_free_slot[0].clear();
 				break;
 			}
 			case SSD_Components::Cache_Sharing_Mode::EQUAL_PARTITIONING:
@@ -76,9 +75,7 @@ namespace SSD_Components
 						delete dram_execution_queue[i].front();
 						dram_execution_queue[i].pop();
 					}
-					for (auto &req : waiting_user_requests_queue_for_dram_free_slot[i]) {
-						delete req;
-					}
+					waiting_user_requests_queue_for_dram_free_slot[i].clear();
 				}
 				break;
 			default:
@@ -95,6 +92,45 @@ namespace SSD_Components
 	{
 		Data_Cache_Manager_Base::Setup_triggers();
 		flash_controller->ConnectToTransactionServicedSignal(handle_transaction_serviced_signal_from_PHY);
+	}
+
+	Cache_Drain_State Data_Cache_Manager_Flash_Advanced::Get_drain_state() const
+	{
+		Cache_Drain_State state;
+		state.Available = true;
+		const unsigned int queues = shared_dram_request_queue ? 1 : stream_count;
+		state.DRAM_transfers = memory_channel_is_busy ? 1 : 0;
+		for (unsigned int queue = 0; queue < queues; ++queue) {
+			const auto cache = per_stream_cache[queue]->Get_drain_state();
+			state.Dirty_pages += cache.Dirty_pages;
+			state.Writeback_pages += cache.Writeback_pages;
+			state.DRAM_transfers += dram_execution_queue[queue].size();
+			state.Waiting_requests += waiting_user_requests_queue_for_dram_free_slot[queue].size();
+			state.Backpressure_sectors += back_pressure_buffer_depth[queue];
+		}
+		return state;
+	}
+
+	bool Data_Cache_Manager_Flash_Advanced::Flush_one_dirty_page()
+	{
+		const auto state = Get_drain_state();
+		if (state.DRAM_transfers || state.Waiting_requests || state.Backpressure_sectors || state.Writeback_pages) return false;
+		const unsigned int caches = shared_dram_request_queue ? 1 : stream_count;
+		for (unsigned int cache = 0; cache < caches; ++cache) {
+			const auto slot = per_stream_cache[cache]->Evict_one_dirty_slot();
+			if (slot.Status == Cache_Slot_Status::EMPTY) continue;
+			auto writes = new std::list<NVM_Transaction*>;
+			const unsigned int sectors = count_sector_no_from_status_bitmap(slot.State_bitmap_of_existing_sectors);
+			writes->push_back(new NVM_Transaction_Flash_WR(Transaction_Source_Type::CACHE, slot.Stream_id,
+				sectors * SECTOR_SIZE_IN_BYTE, slot.LPA, NULL, IO_Flow_Priority_Class::URGENT, slot.Content,
+				slot.State_bitmap_of_existing_sectors, slot.Timestamp));
+			back_pressure_buffer_depth[shared_dram_request_queue ? 0 : slot.Stream_id] += sectors;
+			auto transfer = new Memory_Transfer_Info{sectors * SECTOR_SIZE_IN_BYTE, writes,
+				Data_Cache_Simulation_Event_Type::MEMORY_READ_FOR_CACHE_EVICTION_FINISHED, slot.Stream_id};
+			service_dram_access_request(transfer);
+			return true;
+		}
+		return false;
 	}
 
 	void Data_Cache_Manager_Flash_Advanced::Do_warmup(std::vector<Utils::Workload_Statistics*> workload_stats)
@@ -208,6 +244,7 @@ namespace SSD_Components
 							if (available_sectors_bitmap == tr->read_sectors_bitmap) {
 								user_request->Sectors_serviced_from_cache += count_sector_no_from_status_bitmap(tr->read_sectors_bitmap);
 								user_request->Transaction_list.erase(it++);//the ++ operation should happen here, otherwise the iterator will be part of the list after erasing it from the list
+								delete tr;
 							} else if (available_sectors_bitmap != 0) {
 								user_request->Sectors_serviced_from_cache += count_sector_no_from_status_bitmap(available_sectors_bitmap);
 								tr->read_sectors_bitmap = (tr->read_sectors_bitmap & ~available_sectors_bitmap);
@@ -242,7 +279,15 @@ namespace SSD_Components
 			switch (caching_mode_per_input_stream[user_request->Stream_id])
 			{
 				case Caching_Mode::TURNED_OFF:
+					static_cast<FTL*>(nvm_firmware)->Address_Mapping_Unit->Translate_lpa_to_ppa_and_dispatch(user_request->Transaction_list);
+					return;
 				case Caching_Mode::READ_CACHE:
+					// Write-through data must not leave an older readable cache entry.
+					for (const auto transaction : user_request->Transaction_list) {
+						auto write = static_cast<NVM_Transaction_Flash_WR*>(transaction);
+						if (per_stream_cache[write->Stream_id]->Exists(write->Stream_id, write->LPA))
+							per_stream_cache[write->Stream_id]->Remove_slot(write->Stream_id, write->LPA);
+					}
 					static_cast<FTL*>(nvm_firmware)->Address_Mapping_Unit->Translate_lpa_to_ppa_and_dispatch(user_request->Transaction_list);
 					return;
 				case Caching_Mode::WRITE_CACHE://The data cache manger unit performs like a destage buffer
@@ -298,7 +343,7 @@ namespace SSD_Components
 					Data_Cache_Slot_Type evicted_slot = per_stream_cache[tr->Stream_id]->Evict_one_slot_lru();
 					if (evicted_slot.Status == Cache_Slot_Status::DIRTY_NO_FLASH_WRITEBACK) {
 						evicted_cache_slots->push_back(new NVM_Transaction_Flash_WR(Transaction_Source_Type::CACHE,
-							tr->Stream_id, count_sector_no_from_status_bitmap(evicted_slot.State_bitmap_of_existing_sectors) * SECTOR_SIZE_IN_BYTE,
+							evicted_slot.Stream_id, count_sector_no_from_status_bitmap(evicted_slot.State_bitmap_of_existing_sectors) * SECTOR_SIZE_IN_BYTE,
 							evicted_slot.LPA, NULL, IO_Flow_Priority_Class::URGENT, evicted_slot.Content, evicted_slot.State_bitmap_of_existing_sectors, evicted_slot.Timestamp));
 						cache_eviction_read_size_in_sectors += count_sector_no_from_status_bitmap(evicted_slot.State_bitmap_of_existing_sectors);
 						//DEBUG2("Evicting page" << evicted_slot.LPA << " from write buffer ")
@@ -309,10 +354,19 @@ namespace SSD_Components
 			dram_write_size_in_sectors += count_sector_no_from_status_bitmap(tr->write_sectors_bitmap);
 			//hot/cold data separation
 			if (bloom_filter[tr->Stream_id].find(tr->LPA) == bloom_filter[tr->Stream_id].end()) {
+				// Destage the entire merged slot, including earlier buffered sectors.
+				const auto slot = per_stream_cache[tr->Stream_id]->Get_slot(tr->Stream_id, tr->LPA);
+				tr->write_sectors_bitmap = slot.State_bitmap_of_existing_sectors;
+				tr->Data_and_metadata_size_in_byte = count_sector_no_from_status_bitmap(tr->write_sectors_bitmap) * SECTOR_SIZE_IN_BYTE;
+				tr->Content = slot.Content;
+				tr->DataTimeStamp = slot.Timestamp;
 				per_stream_cache[tr->Stream_id]->Change_slot_status_to_writeback(tr->Stream_id, tr->LPA); //Eagerly write back cold data
 				flash_written_back_write_size_in_sectors += count_sector_no_from_status_bitmap(tr->write_sectors_bitmap);
 				bloom_filter[user_request->Stream_id].insert(tr->LPA);
 				writeback_transactions.push_back(tr);
+			} else {
+				// The cache owns the buffered data; this transaction will not reach PHY.
+				delete tr;
 			}
 			user_request->Transaction_list.erase(it++);
 		}
@@ -349,7 +403,7 @@ namespace SSD_Components
 		
 		//Reset control data structures used for hot/cold separation 
 		if (Simulator->Time() > next_bloom_filter_reset_milestone) {
-			bloom_filter[user_request->Stream_id].clear();
+			for (unsigned int stream = 0; stream < stream_count; ++stream) bloom_filter[stream].clear();
 			next_bloom_filter_reset_milestone = Simulator->Time() + bloom_filter_reset_step;
 		}
 	}
@@ -397,7 +451,7 @@ namespace SSD_Components
 						}
 
 						((Data_Cache_Manager_Flash_Advanced*)_my_instance)->per_stream_cache[transaction->Stream_id]->Update_data(transaction->Stream_id, transaction->LPA, content,
-							timestamp, ((NVM_Transaction_Flash_RD*)transaction)->read_sectors_bitmap | slot.State_bitmap_of_existing_sectors);
+							timestamp, ((NVM_Transaction_Flash_RD*)transaction)->read_sectors_bitmap | slot.State_bitmap_of_existing_sectors, false);
 					} else  {
 						if (!((Data_Cache_Manager_Flash_Advanced*)_my_instance)->per_stream_cache[transaction->Stream_id]->Check_free_slot_availability()) {
 							std::list<NVM_Transaction*>* evicted_cache_slots = new std::list<NVM_Transaction*>;
@@ -405,8 +459,8 @@ namespace SSD_Components
 							if (evicted_slot.Status == Cache_Slot_Status::DIRTY_NO_FLASH_WRITEBACK) {
 								Memory_Transfer_Info* transfer_info = new Memory_Transfer_Info;
 								transfer_info->Size_in_bytes = count_sector_no_from_status_bitmap(evicted_slot.State_bitmap_of_existing_sectors) * SECTOR_SIZE_IN_BYTE;
-								evicted_cache_slots->push_back(new NVM_Transaction_Flash_WR(Transaction_Source_Type::USERIO,
-									transaction->Stream_id, transfer_info->Size_in_bytes, evicted_slot.LPA, NULL, IO_Flow_Priority_Class::UNDEFINED, evicted_slot.Content,
+								evicted_cache_slots->push_back(new NVM_Transaction_Flash_WR(Transaction_Source_Type::CACHE,
+									evicted_slot.Stream_id, transfer_info->Size_in_bytes, evicted_slot.LPA, NULL, IO_Flow_Priority_Class::UNDEFINED, evicted_slot.Content,
 									evicted_slot.State_bitmap_of_existing_sectors, evicted_slot.Timestamp));
 								transfer_info->Related_request = evicted_cache_slots;
 								transfer_info->next_event_type = Data_Cache_Simulation_Event_Type::MEMORY_READ_FOR_CACHE_EVICTION_FINISHED;
@@ -418,6 +472,8 @@ namespace SSD_Components
 								}
 								((Data_Cache_Manager_Flash_Advanced*)_my_instance)->back_pressure_buffer_depth[sharing_id] += cache_eviction_read_size_in_sectors;
 								((Data_Cache_Manager_Flash_Advanced*)_my_instance)->service_dram_access_request(transfer_info);
+							} else {
+								delete evicted_cache_slots;
 							}
 						}
 						((Data_Cache_Manager_Flash_Advanced*)_my_instance)->per_stream_cache[transaction->Stream_id]->Insert_read_data(transaction->Stream_id, transaction->LPA,
@@ -442,6 +498,9 @@ namespace SSD_Components
 			{
 				case Caching_Mode::TURNED_OFF:
 				case Caching_Mode::READ_CACHE:
+					if (caching_mode_per_input_stream[transaction->Stream_id] == Caching_Mode::READ_CACHE
+						&& ((Data_Cache_Manager_Flash_Advanced*)_my_instance)->per_stream_cache[transaction->Stream_id]->Exists(transaction->Stream_id, transaction->LPA))
+						((Data_Cache_Manager_Flash_Advanced*)_my_instance)->per_stream_cache[transaction->Stream_id]->Remove_slot(transaction->Stream_id, transaction->LPA);
 					transaction->UserIORequest->Transaction_list.remove(transaction);
 					if (_my_instance->is_user_request_finished(transaction->UserIORequest)) {
 						_my_instance->broadcast_user_request_serviced_signal(transaction->UserIORequest);

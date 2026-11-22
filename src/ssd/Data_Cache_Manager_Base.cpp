@@ -61,6 +61,8 @@ namespace SSD_Components
 
 	void Data_Cache_Manager_Base::handle_user_request_arrived_signal(User_Request* user_request)
 	{
+		// Host interfaces have segmented the request; observe before cache mutation.
+		_my_instance->nvm_firmware->Observe_host_write(user_request);
 		_my_instance->process_new_user_request(user_request);
 	}
 
