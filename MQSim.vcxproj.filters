@@ -130,6 +130,9 @@
     <ClCompile Include="src\ssd\Data_Cache_Manager_Flash_Simple.cpp">
       <Filter>ssd</Filter>
     </ClCompile>
+    <ClCompile Include="src\ssd\Data_Temperature_Classifier.cpp">
+      <Filter>ssd</Filter>
+    </ClCompile>
     <ClCompile Include="src\ssd\Flash_Block_Manager.cpp">
       <Filter>ssd</Filter>
     </ClCompile>
@@ -376,6 +379,12 @@
       <Filter>ssd</Filter>
     </ClInclude>
     <ClInclude Include="src\ssd\Data_Cache_Manager_Flash_Simple.h">
+      <Filter>ssd</Filter>
+    </ClInclude>
+    <ClInclude Include="src\ssd\Data_Temperature.h">
+      <Filter>ssd</Filter>
+    </ClInclude>
+    <ClInclude Include="src\ssd\Data_Temperature_Classifier.h">
       <Filter>ssd</Filter>
     </ClInclude>
     <ClInclude Include="src\ssd\Flash_Block_Manager.h">
